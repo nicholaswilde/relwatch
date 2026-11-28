@@ -1,0 +1,405 @@
+use std::time::Duration;
+
+use relwatch::cli::OutputFormat;
+use relwatch::commands::check::{execute_check, CheckOptions};
+use relwatch::commands::notify::{execute_notify, NotifyOptions};
+use relwatch::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig, UpstreamKind};
+use relwatch::error::RelwatchError;
+use relwatch::probe::http::HttpProbe;
+use relwatch::probe::{Probe, ProbeContext};
+use relwatch::upstream::github::GitHubClient;
+use relwatch::upstream::oci::OciClient;
+use relwatch::upstream::Upstream;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn http_target(name: &str, repo: &str, url: String, mode: UpstreamKind) -> TargetConfig {
+    TargetConfig {
+        name: name.to_string(),
+        group: Some("apps".to_string()),
+        repo: Some(repo.to_string()),
+        image: None,
+        upstream: mode,
+        tag_prefix: None,
+        probe_spec: ProbeSpec {
+            probe: ProbeKind::Http,
+            bin: None,
+            args: None,
+            host: None,
+            user: None,
+            node: None,
+            vmid: None,
+            cmd: None,
+            url: Some(url),
+            regex: Some(r"v?([0-9]+\.[0-9]+\.[0-9]+)".to_string()),
+            json_pointer: None,
+        },
+        upgrade_cmd: Some(format!("upgrade {name}")),
+        fallback_probe: None,
+    }
+}
+
+#[tokio::test]
+async fn github_release_tag_commit_and_rate_limit() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.4.0",
+            "html_url": "https://github.com/acme/app/releases/tag/v2.4.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/tagged/tags"))
+        .and(query_param("per_page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "name": "v1.9.1" }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "unused",
+            "default_branch": "main"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/commits/commits/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "abcdef1234567890abcdef1234567890abcdef12",
+            "commit": { "committer": { "date": "2026-01-01T00:00:00Z" } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/limited/releases/latest"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", "1700000000"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/throttled/releases/latest"))
+        .respond_with(ResponseTemplate::new(429).insert_header("x-ratelimit-reset", "1700000100"))
+        .mount(&server)
+        .await;
+
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        no_proxy_client(),
+        Some("test-token".into()),
+        Duration::from_secs(5),
+    );
+
+    let rel = gh
+        .fetch_latest("acme/app", UpstreamKind::Release)
+        .await
+        .unwrap();
+    assert_eq!(rel.version, "v2.4.0");
+
+    let tag = gh
+        .fetch_latest("acme/tagged", UpstreamKind::Tag)
+        .await
+        .unwrap();
+    assert_eq!(tag.version, "v1.9.1");
+
+    let commit = gh
+        .fetch_latest("acme/commits", UpstreamKind::Commit)
+        .await
+        .unwrap();
+    assert_eq!(commit.version, "abcdef1234567890abcdef1234567890abcdef12");
+
+    let rl_err = gh
+        .fetch_latest("acme/limited", UpstreamKind::Release)
+        .await
+        .unwrap_err();
+    assert!(rl_err.contains("rate limit exceeded"));
+
+    let t_err = gh
+        .fetch_latest("acme/throttled", UpstreamKind::Release)
+        .await
+        .unwrap_err();
+    assert!(t_err.contains("rate limit exceeded"));
+}
+
+#[tokio::test]
+async fn github_notifications_matching_fallback_and_mark_read() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "101",
+                "reason": "release",
+                "subject": {
+                    "title": "Release 1.5.0",
+                    "type": "Release",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "GetHomepage/Homepage" }
+            },
+            {
+                "id": "102",
+                "reason": "release",
+                "subject": {
+                    "title": "Security update available",
+                    "type": "Release",
+                    "url": format!("{}/repos/acme/fallback/releases/9", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/fallback" }
+            },
+            {
+                "id": "103",
+                "reason": "mention",
+                "subject": {
+                    "title": "Issue discussion",
+                    "type": "Issue",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "GetHomepage/Homepage" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/fallback/releases/9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v3.0.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/101"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/homepage-version"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Homepage v1.4.0"))
+        .mount(&server)
+        .await;
+
+    let client = no_proxy_client();
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client.clone(),
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+    let ctx = ProbeContext {
+        timeout: Duration::from_secs(5),
+        pve_exec: PveExecMode::SshPct,
+        http_client: client,
+    };
+
+    let targets = vec![http_target(
+        "homepage",
+        "gethomepage/homepage",
+        format!("{}/homepage-version", server.uri()),
+        UpstreamKind::Release,
+    )];
+
+    let mut out = Vec::new();
+    let res = execute_notify(
+        &targets,
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: true,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+        },
+        &ctx,
+        &gh,
+        &mut out,
+    )
+    .await;
+
+    assert!(matches!(res, Err(RelwatchError::OutdatedFound)));
+    let json_text = String::from_utf8(out).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["installed"], "1.4.0");
+    assert_eq!(rows[0]["notified"], "1.5.0");
+    assert_eq!(rows[0]["status"], "outdated");
+    assert_eq!(rows[0]["upgrade_cmd"], "upgrade homepage");
+}
+
+#[tokio::test]
+async fn oci_anonymous_and_bearer_challenge_lookup() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/public/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "acme/public",
+            "tags": ["latest", "v1.0.0", "v1.12.0", "v1.2.0", "v1.12.0.sig"]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/library/nginx/tags/list"))
+        .and(header("Authorization", "Bearer oci-secret-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/nginx",
+            "tags": ["1.27.3", "1.27.4", "latest"]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/library/nginx/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(
+                    "Bearer realm=\"{}/token\",service=\"registry.docker.io\",scope=\"repository:library/nginx:pull\"",
+                    server.uri()
+                ),
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .and(query_param("service", "registry.docker.io"))
+        .and(query_param("scope", "repository:library/nginx:pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "oci-secret-jwt"
+        })))
+        .mount(&server)
+        .await;
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", server.uri())
+        .with_registry_override("registry-1.docker.io", server.uri());
+
+    let ghcr_latest = oci.latest_tag("ghcr.io", "acme/public").await.unwrap();
+    assert_eq!(ghcr_latest.version, "v1.12.0");
+
+    let hub_latest = oci
+        .latest_tag("registry-1.docker.io", "library/nginx")
+        .await
+        .unwrap();
+    assert_eq!(hub_latest.version, "1.27.4");
+}
+
+#[tokio::test]
+async fn http_probe_json_pointer_and_check_dedup_plus_fault_isolation() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/app1/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "meta": { "version": "1.0.0" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/app2/version"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/shared/repo/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext {
+        timeout: Duration::from_secs(5),
+        pve_exec: PveExecMode::SshPct,
+        http_client: client.clone(),
+    };
+
+    let json_probe = HttpProbe {
+        url: format!("{}/app1/version", server.uri()),
+        regex: None,
+        json_pointer: Some("/meta/version".to_string()),
+    };
+    let found = json_probe.probe(&ctx).await.unwrap();
+    assert_eq!(found.version, "1.0.0");
+
+    let mut t1 = http_target(
+        "app-ok",
+        "shared/repo",
+        format!("{}/app1/version", server.uri()),
+        UpstreamKind::Release,
+    );
+    t1.probe_spec.json_pointer = Some("/meta/version".to_string());
+    t1.probe_spec.regex = None;
+
+    let t2 = http_target(
+        "app-err",
+        "shared/repo",
+        format!("{}/app2/version", server.uri()),
+        UpstreamKind::Release,
+    );
+
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    let mut out = Vec::new();
+    let res = execute_check(
+        &[t1, t2],
+        CheckOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut out,
+    )
+    .await;
+
+    assert!(matches!(res, Err(RelwatchError::OutdatedFound)));
+    let rows: serde_json::Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+    assert_eq!(rows[0]["name"], "app-ok");
+    assert_eq!(rows[0]["status"], "outdated");
+    assert_eq!(rows[1]["name"], "app-err");
+    assert_eq!(rows[1]["status"], "error");
+}

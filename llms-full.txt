@@ -1,0 +1,88 @@
+# relwatch — Full Reference
+
+> Declarative, concurrent Rust CLI for comparing installed software versions across local tools, SSH/Proxmox LXC containers, HTTP endpoints, and Docker Compose stacks against upstream GitHub releases, tags, commits, notifications, and OCI registries.
+
+## Architecture Overview
+
+- `src/main.rs` -> `relwatch::run()` (`src/lib.rs`)
+- `src/cli.rs` — `clap` derive parser with global flags (`--config`, `--output`, `--token`, `--concurrency`, `--timeout`, `--outdated-only`, `--fail-on-outdated`) and subcommands (`check`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update` / `self-update`).
+- `src/config.rs` — Layered configuration precedence (`CLI > RELWATCH_* env > --config OR ./.relwatch.toml > ~/.config/relwatch/config.toml > defaults`).
+- `src/error.rs` — `RelwatchError` (`thiserror`) with `exit_code()`: `2` for `OutdatedFound`, `1` for runtime/config errors, `0` on success.
+- `src/version.rs` — `normalize_version`, `extract_version`, `extract_notification_version`, `compare_version_order`, and `compare_versions` (SemVer -> dotted-numeric tuple -> commit SHA prefix).
+- `src/output.rs` — `comfy-table`, `serde_json`, GFM markdown, and colorized plain TSV renderers.
+- `src/probe/` — `local` (`--version`, `-V`, `uv tool list`, `brew list --versions`), `ssh` / `pct` (`ssh -o BatchMode=yes` / `pvectl exec`), `http` (regex / JSON pointer), and `compose` (`ignore::WalkBuilder` + `serde_yaml_ng` + OCI reference parsing).
+- `src/upstream/` — `GitHubClient` (releases, tags, commits, release notifications, rate-limit detection, token precedence `RELWATCH_GITHUB_TOKEN > GITHUB_TOKEN > gh auth token`), `OciClient` (Distribution v2 `/v2/{repo}/tags/list` + Bearer `WWW-Authenticate` challenge), and `UpstreamCache` (per-run deduplication keyed by `(provider, identifier, mode)`).
+
+## Layered Configuration Example
+
+```toml
+[defaults]
+output = "table"
+concurrency = 8
+timeout_secs = 15
+pve_exec = "ssh-pct"
+
+[[targets]]
+name = "ripgrep"
+group = "tools"
+repo = "BurntSushi/ripgrep"
+probe = "local"
+bin = "rg"
+upgrade_cmd = "brew upgrade ripgrep"
+
+[[targets]]
+name = "stirling-pdf"
+group = "apps"
+repo = "Stirling-Tools/Stirling-PDF"
+probe = "pct"
+node = "pve04"
+vmid = 133
+cmd = ["unzip", "-q", "-c", "/opt/Stirling-PDF/Stirling-PDF.jar", "META-INF/MANIFEST.MF"]
+regex = 'Implementation-Version:\s*([^\r\n]+)'
+
+[[targets]]
+name = "localsend"
+group = "apps"
+repo = "localsend/web"
+upstream = "commit"
+probe = "pct"
+node = "pve04"
+vmid = 103
+cmd = ["git", "-C", "/opt/localsend", "rev-parse", "--short", "HEAD"]
+
+[[targets]]
+name = "homepage"
+group = "apps"
+repo = "gethomepage/homepage"
+probe = "http"
+url = "http://192.168.1.47:3000"
+regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+
+[targets.fallback_probe]
+probe = "pct"
+node = "pve04"
+vmid = 110
+cmd = ["cat", "/opt/homepage_version.txt"]
+regex = '([0-9.]+)'
+```
+
+## CLI Commands
+
+- `relwatch check [TARGETS...] [--group <NAME>] [--node <NODE>]`
+- `relwatch notify [--all] [--group <NAME>] [--mark-read]`
+- `relwatch compose [PATHS...] [--ignore-floating]`
+- `relwatch list [--group <NAME>]`
+- `relwatch init [--force]`
+- `relwatch doctor`
+- `relwatch completions <SHELL>`
+- `relwatch man`
+- `relwatch update [--check] [--yes] [--version <VER>]`
+
+## Development & Quality Gates
+
+- `task check` — `cargo check`
+- `task test` — `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `task lint:md` — `rumdl check .`
+- `task lint:toml` — `taplo fmt --check && taplo lint`
+- `task lint:yaml` — `yamllint-rs .`
+- `task docs:build` — `uv run zensical build --clean`

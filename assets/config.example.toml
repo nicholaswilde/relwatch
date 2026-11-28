@@ -1,0 +1,92 @@
+# relwatch example configuration
+# Save to ~/.config/relwatch/config.toml (global) or ./.relwatch.toml (project-local).
+
+[defaults]
+# Output format: "table", "json", "markdown", or "plain"
+output = "table"
+# Maximum concurrent probe and upstream lookups
+concurrency = 8
+# Per-probe and HTTP request timeout in seconds
+timeout_secs = 15
+# Proxmox LXC execution mode: "ssh-pct" (ssh <node> pct exec <vmid>) or "pvectl"
+pve_exec = "ssh-pct"
+
+# Local binary probe (uses --version / -V, falling back to `uv tool list` and `brew`)
+[[targets]]
+name = "ripgrep"
+group = "tools"
+repo = "BurntSushi/ripgrep"
+probe = "local"
+bin = "rg"
+upgrade_cmd = "brew upgrade ripgrep"
+
+[[targets]]
+name = "zensical"
+group = "tools"
+repo = "zensical/zensical"
+probe = "local"
+bin = "zensical"
+upgrade_cmd = "uv tool upgrade zensical"
+
+# Proxmox LXC container probe with custom regex extraction
+[[targets]]
+name = "stirling-pdf"
+group = "apps"
+repo = "Stirling-Tools/Stirling-PDF"
+probe = "pct"
+node = "pve04"
+vmid = 133
+cmd = [
+  "unzip",
+  "-q",
+  "-c",
+  "/opt/Stirling-PDF/Stirling-PDF.jar",
+  "META-INF/MANIFEST.MF",
+]
+regex = 'Implementation-Version:\s*([^\r\n]+)'
+
+# Track upstream default-branch commit SHA instead of GitHub releases
+[[targets]]
+name = "localsend"
+group = "apps"
+repo = "localsend/web"
+upstream = "commit"
+probe = "pct"
+node = "pve04"
+vmid = 103
+cmd = ["git", "-C", "/opt/localsend", "rev-parse", "--short", "HEAD"]
+
+# HTTP endpoint probe with Proxmox LXC fallback probe
+[[targets]]
+name = "homepage"
+group = "apps"
+repo = "gethomepage/homepage"
+probe = "http"
+url = "http://192.168.1.47:3000"
+regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+
+[targets.fallback_probe]
+probe = "pct"
+node = "pve04"
+vmid = 110
+cmd = ["cat", "/opt/homepage_version.txt"]
+regex = '([0-9.]+)'
+
+# Remote SSH host probe
+# [[targets]]
+# name = "caddy"
+# group = "infra"
+# repo = "caddyserver/caddy"
+# probe = "ssh"
+# host = "proxy01.internal"
+# user = "admin"
+# cmd = ["caddy", "version"]
+
+# OCI container image target
+# [[targets]]
+# name = "nginx"
+# group = "containers"
+# upstream = "oci"
+# image = "nginx:1.27.3"
+# probe = "http"
+# url = "http://127.0.0.1:8080/version"

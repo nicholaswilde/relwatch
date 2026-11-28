@@ -1,0 +1,28 @@
+[defaults]
+output = "table"
+concurrency = 4
+timeout_secs = 10
+pve_exec = "ssh-pct"
+
+[[targets]]
+name = "ripgrep"
+group = "tools"
+repo = "BurntSushi/ripgrep"
+probe = "local"
+bin = "rg"
+upgrade_cmd = "brew upgrade ripgrep"
+
+[[targets]]
+name = "homepage"
+group = "apps"
+repo = "gethomepage/homepage"
+probe = "http"
+url = "http://127.0.0.1:3000"
+regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+
+[targets.fallback_probe]
+probe = "pct"
+node = "pve04"
+vmid = 110
+cmd = ["cat", "/opt/homepage_version.txt"]
+regex = '([0-9.]+)'

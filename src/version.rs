@@ -1,0 +1,283 @@
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use semver::Version;
+
+use crate::config::UpstreamKind;
+
+/// Comparison outcome between an installed version and an upstream version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionStatus {
+    UpToDate,
+    Outdated,
+    Ahead,
+    Unknown,
+}
+
+fn default_version_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"v?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)").unwrap())
+}
+
+fn commit_sha_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([0-9a-fA-F]{7,40})\b").unwrap())
+}
+
+fn prefixed_version_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]+[-_/][vV]?(\d.*)$").unwrap())
+}
+
+/// Normalize a version string by stripping optional tag prefixes and leading `v`/`V`.
+pub fn normalize_version(raw: &str, tag_prefix: Option<&str>) -> String {
+    let mut s = raw.trim();
+    if let Some(prefix) = tag_prefix {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    } else if let Some(caps) = prefixed_version_regex().captures(s) {
+        if let Some(m) = caps.get(1) {
+            return m.as_str().to_string();
+        }
+    }
+
+    s.strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s)
+        .to_string()
+}
+
+/// Extract a version or commit SHA from command or HTTP output using a custom regex or defaults.
+pub fn extract_version(text: &str, custom_regex: Option<&str>) -> Option<String> {
+    if let Some(pattern) = custom_regex {
+        let re = Regex::new(pattern).ok()?;
+        let caps = re.captures(text)?;
+        let matched = caps
+            .get(1)
+            .or_else(|| caps.get(0))?
+            .as_str()
+            .trim()
+            .to_string();
+        return (!matched.is_empty()).then_some(matched);
+    }
+
+    if let Some(caps) = default_version_regex().captures(text) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+
+    commit_sha_regex()
+        .captures(text)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_ascii_lowercase())
+}
+
+/// Extract a release version from a GitHub notification `subject.title`.
+pub fn extract_notification_version(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(caps) = default_version_regex().captures(trimmed) {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DottedVersion {
+    parts: Vec<u64>,
+    prerelease: Option<String>,
+}
+
+fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
+    let without_build = input.split('+').next()?.trim();
+    if without_build.is_empty() {
+        return None;
+    }
+
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+
+    let segments: Vec<&str> = core.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|seg| seg.is_empty()) {
+        return None;
+    }
+    let parts = segments
+        .into_iter()
+        .map(|seg| seg.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()?;
+
+    Some(DottedVersion { parts, prerelease })
+}
+
+fn compare_dotted(a: &DottedVersion, b: &DottedVersion) -> Ordering {
+    let max_len = a.parts.len().max(b.parts.len());
+    for idx in 0..max_len {
+        let lhs = a.parts.get(idx).copied().unwrap_or(0);
+        let rhs = b.parts.get(idx).copied().unwrap_or(0);
+        match lhs.cmp(&rhs) {
+            Ordering::Equal => {}
+            non_eq => return non_eq,
+        }
+    }
+
+    match (&a.prerelease, &b.prerelease) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+    }
+}
+
+/// Order two version strings using SemVer first, then dotted-numeric tuple fallback.
+pub fn compare_version_order(a: &str, b: &str, tag_prefix: Option<&str>) -> Option<Ordering> {
+    let na = normalize_version(a, tag_prefix);
+    let nb = normalize_version(b, tag_prefix);
+
+    if let (Ok(va), Ok(vb)) = (Version::parse(&na), Version::parse(&nb)) {
+        return Some(va.cmp(&vb));
+    }
+
+    if let (Some(da), Some(db)) = (parse_dotted_version(&na), parse_dotted_version(&nb)) {
+        return Some(compare_dotted(&da, &db));
+    }
+
+    None
+}
+
+/// Compare an installed version against an upstream version for the given upstream mode.
+pub fn compare_versions(
+    installed: &str,
+    upstream: &str,
+    mode: UpstreamKind,
+    tag_prefix: Option<&str>,
+) -> VersionStatus {
+    if mode == UpstreamKind::Commit {
+        let inst = installed.trim().to_ascii_lowercase();
+        let up = upstream.trim().to_ascii_lowercase();
+        if inst.len() >= 7 && up.len() >= 7 && (up.starts_with(&inst) || inst.starts_with(&up)) {
+            return VersionStatus::UpToDate;
+        }
+        return VersionStatus::Outdated;
+    }
+
+    if let Some(ord) = compare_version_order(installed, upstream, tag_prefix) {
+        return match ord {
+            Ordering::Equal => VersionStatus::UpToDate,
+            Ordering::Less => VersionStatus::Outdated,
+            Ordering::Greater => VersionStatus::Ahead,
+        };
+    }
+
+    let na = normalize_version(installed, tag_prefix);
+    let nb = normalize_version(upstream, tag_prefix);
+    if na == nb {
+        VersionStatus::UpToDate
+    } else {
+        VersionStatus::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_strips_v_and_tag_prefixes() {
+        assert_eq!(normalize_version("v1.2.3", None), "1.2.3");
+        assert_eq!(normalize_version("V2.0.0", None), "2.0.0");
+        assert_eq!(normalize_version("app-v1.2.3", None), "1.2.3");
+        assert_eq!(normalize_version("rel-2.4.0", Some("rel-")), "2.4.0");
+    }
+
+    #[test]
+    fn compare_semver_and_dotted_numeric() {
+        assert_eq!(
+            compare_versions("1.2.3", "v1.2.3", UpstreamKind::Release, None),
+            VersionStatus::UpToDate
+        );
+        assert_eq!(
+            compare_versions("1.2.2", "v1.2.3", UpstreamKind::Release, None),
+            VersionStatus::Outdated
+        );
+        assert_eq!(
+            compare_versions("1.3.0", "v1.2.3", UpstreamKind::Release, None),
+            VersionStatus::Ahead
+        );
+        assert_eq!(
+            compare_versions("1.2", "1.2.1", UpstreamKind::Tag, None),
+            VersionStatus::Outdated
+        );
+        assert_eq!(
+            compare_versions("2026.1.2.3", "2026.1.2.3", UpstreamKind::Release, None),
+            VersionStatus::UpToDate
+        );
+        assert_eq!(
+            compare_versions("2026.1.2.3", "2026.1.2.4", UpstreamKind::Release, None),
+            VersionStatus::Outdated
+        );
+        assert_eq!(
+            compare_versions("1.0.0-rc.1", "1.0.0", UpstreamKind::Release, None),
+            VersionStatus::Outdated
+        );
+    }
+
+    #[test]
+    fn compare_commit_shas_prefix_and_case_insensitive() {
+        assert_eq!(
+            compare_versions("AbC1234", "abc1234567890def", UpstreamKind::Commit, None),
+            VersionStatus::UpToDate
+        );
+        assert_eq!(
+            compare_versions("deadbee", "abc1234567890def", UpstreamKind::Commit, None),
+            VersionStatus::Outdated
+        );
+    }
+
+    #[test]
+    fn extract_version_regex_and_default() {
+        let jar_manifest = "Manifest-Version: 1.0\r\nImplementation-Version: 0.44.2\r\n";
+        assert_eq!(
+            extract_version(jar_manifest, Some(r"Implementation-Version:\s*([^\r\n]+)")).as_deref(),
+            Some("0.44.2")
+        );
+        assert_eq!(
+            extract_version("ripgrep 14.1.1 (rev 4649aa9)", None).as_deref(),
+            Some("14.1.1")
+        );
+        assert_eq!(
+            extract_version("HEAD is at a1b2c3d", None).as_deref(),
+            Some("a1b2c3d")
+        );
+    }
+
+    #[test]
+    fn extract_notification_titles() {
+        assert_eq!(
+            extract_notification_version("v1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            extract_notification_version("Release 2.4.0").as_deref(),
+            Some("2.4.0")
+        );
+        assert_eq!(
+            extract_notification_version("app-v3.1.0-beta.1: bugfixes").as_deref(),
+            Some("3.1.0-beta.1")
+        );
+        assert_eq!(
+            extract_notification_version("2026.1.2.3").as_deref(),
+            Some("2026.1.2.3")
+        );
+        assert_eq!(extract_notification_version("New release available"), None);
+    }
+}
