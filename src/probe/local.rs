@@ -25,7 +25,7 @@ impl Probe for LocalProbe {
 
             let mut last_err = String::new();
             for args in arg_candidates {
-                match run_command_capture(&self.bin, &args, ctx.timeout).await {
+                match run_command_capture(&self.bin, &args, ctx.timeout, false).await {
                     Ok(raw) => {
                         if let Some(version) = extract_version(&raw, self.regex.as_deref()) {
                             return Ok(InstalledVersion {
@@ -62,6 +62,7 @@ async fn run_command_capture(
     program: &str,
     args: &[String],
     limit: std::time::Duration,
+    require_success: bool,
 ) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).kill_on_drop(true);
@@ -80,21 +81,15 @@ async fn run_command_capture(
         (true, true) => String::new(),
     };
 
-    if !output.status.success() && combined.is_empty() {
+    if !output.status.success() && (require_success || combined.is_empty()) {
         return Err(format!("`{program}` exited with status {}", output.status));
     }
 
     Ok(combined)
 }
 
-async fn probe_uv_tool(
-    name: &str,
-    bin: &str,
-    limit: std::time::Duration,
-) -> Option<InstalledVersion> {
-    let out = run_command_capture("uv", &["tool".into(), "list".into()], limit)
-        .await
-        .ok()?;
+/// Parse `uv tool list` stdout into an `InstalledVersion` matching `name` or `bin`.
+pub fn parse_uv_tool_list(out: &str, name: &str, bin: &str) -> Option<InstalledVersion> {
     for line in out.lines() {
         let trimmed = line.trim();
         let mut parts = trimmed.split_whitespace();
@@ -112,21 +107,43 @@ async fn probe_uv_tool(
     None
 }
 
+/// Parse `brew list --versions <formula>` stdout into an `InstalledVersion`.
+pub fn parse_brew_versions(out: &str) -> Option<InstalledVersion> {
+    let trimmed = out.trim();
+    trimmed
+        .split_whitespace()
+        .nth(1)
+        .filter(|ver| ver.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(|ver| InstalledVersion {
+            version: ver.to_string(),
+            raw: trimmed.to_string(),
+            source: "brew".to_string(),
+        })
+}
+
+async fn probe_uv_tool(
+    name: &str,
+    bin: &str,
+    limit: std::time::Duration,
+) -> Option<InstalledVersion> {
+    let out = run_command_capture("uv", &["tool".into(), "list".into()], limit, true)
+        .await
+        .ok()?;
+    parse_uv_tool_list(&out, name, bin)
+}
+
 async fn probe_brew(name: &str, bin: &str, limit: std::time::Duration) -> Option<InstalledVersion> {
     for candidate in [name, bin] {
         if let Ok(out) = run_command_capture(
             "brew",
             &["list".into(), "--versions".into(), candidate.to_string()],
             limit,
+            true,
         )
         .await
         {
-            if let Some(ver) = out.split_whitespace().nth(1) {
-                return Some(InstalledVersion {
-                    version: ver.to_string(),
-                    raw: out,
-                    source: "brew".to_string(),
-                });
+            if let Some(found) = parse_brew_versions(&out) {
+                return Some(found);
             }
         }
     }

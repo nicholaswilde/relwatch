@@ -106,7 +106,8 @@ pub fn build_pct_command(
     }
 }
 
-async fn exec_remote(
+/// Execute a command and extract a version from stdout (or stderr fallback).
+pub async fn exec_remote(
     program: &str,
     args: &[String],
     regex: Option<&str>,

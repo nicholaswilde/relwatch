@@ -204,3 +204,30 @@ fn cli_doctor_completions_and_man() {
         .success()
         .stdout(predicate::str::contains(".TH relwatch"));
 }
+
+#[test]
+fn cli_missing_config_exits_one_and_empty_check_exits_zero() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+
+    let Some(mut err_cmd) = relwatch_cmd() else {
+        return;
+    };
+    err_cmd
+        .args(["--config", missing.to_str().unwrap(), "list"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("error:"));
+
+    let empty = dir.path().join("empty.toml");
+    std::fs::write(&empty, "[defaults]\noutput = 'json'\n").unwrap();
+
+    let Some(mut ok_cmd) = relwatch_cmd() else {
+        return;
+    };
+    ok_cmd
+        .args(["--config", empty.to_str().unwrap(), "check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[]"));
+}
