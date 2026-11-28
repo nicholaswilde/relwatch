@@ -41,6 +41,7 @@ src/
 - **Git Operations**: Prefix `git` commands with `rtk` (e.g., `rtk git status`, `rtk git diff`, `rtk git log`).
 - **GitHub CLI**: Prefix `gh` commands with `rtk` and pipe to `cat` (e.g., `rtk gh issue list | cat`).
 - **File Discovery & Search**: Use `rtk fd` over `find`, `rtk rg` over `grep`.
+- **Ripwire Operations**: Prefix `ripwire` commands with `rtk` (e.g., `rtk ripwire . --for="<task>"`). Always invoke via CLI, never MCP.
 - **Rust & Task**: Use `rtk test task test` or `rtk err cargo clippy`, `rtk rumdl check .`, `rtk taplo fmt --check`.
 - **Python**: Prefix Python commands with `rtk uv run <cmd>`.
 <!-- rtk-end -->
