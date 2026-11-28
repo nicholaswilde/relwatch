@@ -59,17 +59,30 @@ relwatch doctor
 
 ---
 
-## :books:&nbsp; Documentation
+## :book:&nbsp; Documentation
 
-- [Home](index.md)
-- [About](about.md)
-- [Installation](installation.md)
-- [Usage](usage.md)
-- [Configuration](configuration.md)
-- [Security](security.md)
-- [Contributing](CONTRIBUTING.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
+Documentation can be found on the [relwatch documentation site](https://nicholaswilde.io/relwatch).
 
-## :scales:&nbsp; License
+---
+
+## :star:&nbsp; Contributing
+
+See [Contributing](https://nicholaswilde.io/relwatch/CONTRIBUTING/).
+
+---
+
+## :sparkles:&nbsp; Code of Conduct
+
+See [Code of Conduct](https://nicholaswilde.io/relwatch/CODE_OF_CONDUCT/).
+
+---
+
+## :balance_scale:&nbsp; License
 
 [Apache License 2.0](../LICENSE)
+
+---
+
+## :pencil:&nbsp; Author
+
+This project was started in 2026 by [Nicholas Wilde](https://github.com/nicholaswilde/).
