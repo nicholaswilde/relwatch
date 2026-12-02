@@ -4,9 +4,9 @@
 
 - `relwatch` never stores GitHub tokens in `.relwatch.toml` or `~/.config/relwatch/config.toml`.
 - Tokens are resolved in order from:
-  1. `--token` / `RELWATCH_GITHUB_TOKEN`
-  2. `GITHUB_TOKEN`
-  3. `gh auth token` (via GitHub CLI)
+    1. `--token` / `RELWATCH_GITHUB_TOKEN`
+    2. `GITHUB_TOKEN`
+    3. `gh auth token` (via GitHub CLI)
 - `relwatch doctor` reports only which source resolved a token, never the token value.
 
 ## :shield: Transport & Remote Execution
