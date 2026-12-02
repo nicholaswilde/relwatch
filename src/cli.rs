@@ -42,7 +42,7 @@ pub struct Cli {
     #[arg(short, long, value_enum, global = true, env = "RELWATCH_OUTPUT")]
     pub output: Option<OutputFormat>,
 
-    /// GitHub API token (fallback: GITHUB_TOKEN env var, then `gh auth token`)
+    /// GitHub API token (fallback: GITHUB_TOKEN, GH_TOKEN env vars, then `gh auth token`)
     #[arg(long, global = true, env = "RELWATCH_GITHUB_TOKEN")]
     pub token: Option<String>,
 

@@ -859,8 +859,9 @@ async fn upstream_github_and_oci_error_paths() {
         "RELWATCH_GITHUB_TOKEN / --token"
     );
     assert_eq!(TokenSource::GithubTokenEnv.label(), "GITHUB_TOKEN");
+    assert_eq!(TokenSource::GhTokenEnv.label(), "GH_TOKEN");
     assert_eq!(TokenSource::GhCli.label(), "gh auth token");
-    assert!(resolve_github_token_with(None, None, || Some("  ".into())).is_none());
+    assert!(resolve_github_token_with(None, None, None, || Some("  ".into())).is_none());
 
     assert!(parse_bearer_challenge("Basic realm=x").is_none());
     assert!(select_highest_version_tag(&["latest".into(), "a.sig".into()]).is_none());

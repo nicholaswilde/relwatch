@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::process::Command;
 use std::time::Duration;
 
@@ -8,7 +9,9 @@ use tokio::time::timeout;
 
 use crate::config::UpstreamKind;
 use crate::upstream::{parse_next_link, BoxFuture, Upstream, UpstreamRelease};
-use crate::version::extract_notification_version;
+use crate::version::{
+    compare_version_order, extract_notification_version, has_non_release_prefix, is_prerelease_tag,
+};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com";
 const DEFAULT_MAX_GITHUB_PAGES: usize = 20;
@@ -18,6 +21,7 @@ const DEFAULT_MAX_GITHUB_PAGES: usize = 20;
 pub enum TokenSource {
     CliOrRelwatchEnv,
     GithubTokenEnv,
+    GhTokenEnv,
     GhCli,
 }
 
@@ -26,15 +30,17 @@ impl TokenSource {
         match self {
             Self::CliOrRelwatchEnv => "RELWATCH_GITHUB_TOKEN / --token",
             Self::GithubTokenEnv => "GITHUB_TOKEN",
+            Self::GhTokenEnv => "GH_TOKEN",
             Self::GhCli => "gh auth token",
         }
     }
 }
 
-/// Resolve GitHub token using precedence: `--token` / `RELWATCH_GITHUB_TOKEN` > `GITHUB_TOKEN` > `gh auth token`.
+/// Resolve GitHub token using precedence: `--token` / `RELWATCH_GITHUB_TOKEN` > `GITHUB_TOKEN` > `GH_TOKEN` > `gh auth token`.
 pub fn resolve_github_token(cli_token: Option<&str>) -> Option<(String, TokenSource)> {
-    let env_gh = std::env::var("GITHUB_TOKEN").ok();
-    resolve_github_token_with(cli_token, env_gh.as_deref(), || {
+    let env_github = std::env::var("GITHUB_TOKEN").ok();
+    let env_gh = std::env::var("GH_TOKEN").ok();
+    resolve_github_token_with(cli_token, env_github.as_deref(), env_gh.as_deref(), || {
         Command::new("gh")
             .args(["auth", "token"])
             .output()
@@ -47,6 +53,7 @@ pub fn resolve_github_token(cli_token: Option<&str>) -> Option<(String, TokenSou
 pub fn resolve_github_token_with<F>(
     cli_token: Option<&str>,
     github_token_env: Option<&str>,
+    gh_token_env: Option<&str>,
     gh_cli_lookup: F,
 ) -> Option<(String, TokenSource)>
 where
@@ -57,6 +64,9 @@ where
     }
     if let Some(tok) = github_token_env.map(str::trim).filter(|s| !s.is_empty()) {
         return Some((tok.to_string(), TokenSource::GithubTokenEnv));
+    }
+    if let Some(tok) = gh_token_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((tok.to_string(), TokenSource::GhTokenEnv));
     }
     if let Some(tok) = gh_cli_lookup() {
         let trimmed = tok.trim();
@@ -188,34 +198,44 @@ impl GitHubClient {
         Ok(headers)
     }
 
-    async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+    async fn fetch_json_with_status<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
-    ) -> Result<(T, HeaderMap), String> {
-        let headers = self.build_headers()?;
+    ) -> Result<(T, HeaderMap), (Option<StatusCode>, String)> {
+        let headers = self.build_headers().map_err(|e| (None, e))?;
         let resp = timeout(self.timeout, self.client.get(url).headers(headers).send())
             .await
-            .map_err(|_| format!("GitHub request timed out for {url}"))?
-            .map_err(|err| format!("GitHub request failed for {url}: {err}"))?;
+            .map_err(|_| (None, format!("GitHub request timed out for {url}")))?
+            .map_err(|err| (None, format!("GitHub request failed for {url}: {err}")))?;
 
-        check_rate_limit(&resp)?;
+        check_rate_limit(&resp).map_err(|e| (Some(resp.status()), e))?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!(
-                "GitHub API HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
+            return Err((
+                Some(status),
+                format!("GitHub API HTTP {}: {}", status.as_u16(), body.trim()),
             ));
         }
 
         let resp_headers = resp.headers().clone();
-        let data = resp
-            .json::<T>()
-            .await
-            .map_err(|err| format!("failed parsing GitHub JSON from {url}: {err}"))?;
+        let data = resp.json::<T>().await.map_err(|err| {
+            (
+                Some(status),
+                format!("failed parsing GitHub JSON from {url}: {err}"),
+            )
+        })?;
         Ok((data, resp_headers))
+    }
+
+    async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<(T, HeaderMap), String> {
+        self.fetch_json_with_status(url)
+            .await
+            .map_err(|(_, msg)| msg)
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
@@ -223,24 +243,52 @@ impl GitHubClient {
     }
 
     pub async fn latest_release(&self, repo: &str) -> Result<UpstreamRelease, String> {
+        self.latest_release_filtered(repo, None, false).await
+    }
+
+    /// Fetch latest GitHub Release, automatically falling back to `latest_tag_filtered` on HTTP 404.
+    pub async fn latest_release_filtered(
+        &self,
+        repo: &str,
+        tag_prefix: Option<&str>,
+        include_prereleases: bool,
+    ) -> Result<UpstreamRelease, String> {
         let url = format!("{}/repos/{repo}/releases/latest", self.api_base);
-        let rel: ReleaseResp = self.get_json(&url).await?;
-        Ok(UpstreamRelease {
-            version: rel.tag_name,
-            url: rel.html_url,
-            published_at: rel.published_at,
-        })
+        match self.fetch_json_with_status::<ReleaseResp>(&url).await {
+            Ok((rel, _)) => Ok(UpstreamRelease {
+                version: rel.tag_name,
+                url: rel.html_url,
+                published_at: rel.published_at,
+            }),
+            Err((Some(StatusCode::NOT_FOUND), _)) => {
+                self.latest_tag_filtered(repo, tag_prefix, include_prereleases)
+                    .await
+            }
+            Err((_, msg)) => Err(msg),
+        }
     }
 
     pub async fn latest_tag(&self, repo: &str) -> Result<UpstreamRelease, String> {
-        let url = format!("{}/repos/{repo}/tags?per_page=1", self.api_base);
+        self.latest_tag_filtered(repo, None, false).await
+    }
+
+    /// Fetch up to 100 tags for `repo` and select the highest valid SemVer / dotted-numeric tag.
+    pub async fn latest_tag_filtered(
+        &self,
+        repo: &str,
+        tag_prefix: Option<&str>,
+        include_prereleases: bool,
+    ) -> Result<UpstreamRelease, String> {
+        let url = format!("{}/repos/{repo}/tags?per_page=100", self.api_base);
         let tags: Vec<TagResp> = self.get_json(&url).await?;
-        let first = tags
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("no tags found for {repo}"))?;
+        if tags.is_empty() {
+            return Err(format!("no tags found for {repo}"));
+        }
+        let names: Vec<String> = tags.into_iter().map(|t| t.name).collect();
+        let best = select_highest_github_tag(&names, tag_prefix, include_prereleases)
+            .ok_or_else(|| format!("no valid version tags found for {repo}"))?;
         Ok(UpstreamRelease {
-            version: first.name,
+            version: best,
             url: None,
             published_at: None,
         })
@@ -375,6 +423,34 @@ impl GitHubClient {
     }
 }
 
+/// Choose the highest valid SemVer / dotted-numeric GitHub tag, respecting `tag_prefix` and pre-release policy.
+pub fn select_highest_github_tag(
+    tags: &[String],
+    tag_prefix: Option<&str>,
+    include_prereleases: bool,
+) -> Option<String> {
+    let prefix_filter = tag_prefix.filter(|p| !p.is_empty());
+    let mut candidates: Vec<&String> = tags
+        .iter()
+        .filter(|tag| {
+            if let Some(prefix) = prefix_filter {
+                if !tag.starts_with(prefix) {
+                    return false;
+                }
+            }
+            let stripped = prefix_filter
+                .and_then(|p| tag.strip_prefix(p))
+                .unwrap_or(tag.as_str());
+            !has_non_release_prefix(stripped)
+                && (include_prereleases || !is_prerelease_tag(stripped))
+                && compare_version_order(tag, tag, tag_prefix).is_some()
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| compare_version_order(a, b, tag_prefix).unwrap_or(Ordering::Equal));
+    candidates.last().map(|s| (*s).clone())
+}
+
 fn check_rate_limit(resp: &reqwest::Response) -> Result<(), String> {
     let status = resp.status();
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
@@ -420,17 +496,56 @@ mod tests {
     #[test]
     fn token_precedence_cli_then_env_then_gh() {
         assert_eq!(
-            resolve_github_token_with(Some("cli-tok"), Some("env-tok"), || Some("gh-tok".into())),
+            resolve_github_token_with(Some("cli-tok"), Some("env-tok"), Some("gh-env-tok"), || {
+                Some("gh-tok".into())
+            }),
             Some(("cli-tok".into(), TokenSource::CliOrRelwatchEnv))
         );
         assert_eq!(
-            resolve_github_token_with(None, Some("env-tok"), || Some("gh-tok".into())),
+            resolve_github_token_with(None, Some("env-tok"), Some("gh-env-tok"), || {
+                Some("gh-tok".into())
+            }),
             Some(("env-tok".into(), TokenSource::GithubTokenEnv))
         );
         assert_eq!(
-            resolve_github_token_with(Some("   "), Some(""), || Some("gh-tok\n".into())),
+            resolve_github_token_with(None, Some("  "), Some("gh-env-tok"), || {
+                Some("gh-tok".into())
+            }),
+            Some(("gh-env-tok".into(), TokenSource::GhTokenEnv))
+        );
+        assert_eq!(
+            resolve_github_token_with(Some("   "), Some(""), None, || Some("gh-tok\n".into())),
             Some(("gh-tok".into(), TokenSource::GhCli))
         );
-        assert_eq!(resolve_github_token_with(None, None, || None), None);
+        assert_eq!(resolve_github_token_with(None, None, None, || None), None);
+    }
+
+    #[test]
+    fn select_highest_github_tag_handles_semver_prefix_and_prereleases() {
+        let tags = vec![
+            "pr-999".to_string(),
+            "v1.2.0".to_string(),
+            "v1.10.0".to_string(),
+            "v2.0.0-rc.1".to_string(),
+            "cli-v3.1.0".to_string(),
+            "cli-v2.9.0".to_string(),
+            "latest".to_string(),
+        ];
+        assert_eq!(
+            select_highest_github_tag(&tags, None, false).as_deref(),
+            Some("cli-v3.1.0")
+        );
+        assert_eq!(
+            select_highest_github_tag(&tags, Some("v"), false).as_deref(),
+            Some("v1.10.0")
+        );
+        assert_eq!(
+            select_highest_github_tag(&tags, Some("v"), true).as_deref(),
+            Some("v2.0.0-rc.1")
+        );
+        assert_eq!(
+            select_highest_github_tag(&tags, Some("cli-v"), false).as_deref(),
+            Some("cli-v3.1.0")
+        );
     }
 }

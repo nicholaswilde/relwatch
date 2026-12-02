@@ -63,7 +63,7 @@ async fn github_release_tag_commit_and_rate_limit() {
 
     Mock::given(method("GET"))
         .and(path("/repos/acme/tagged/tags"))
-        .and(query_param("per_page", "1"))
+        .and(query_param("per_page", "100"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             { "name": "v1.9.1" }
         ])))
@@ -140,6 +140,56 @@ async fn github_release_tag_commit_and_rate_limit() {
         .await
         .unwrap_err();
     assert!(t_err.contains("rate limit exceeded"));
+}
+
+#[tokio::test]
+async fn github_release_404_falls_back_to_highest_semver_tag() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/tagonly/releases/latest"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/tagonly/tags"))
+        .and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "name": "pr-999" },
+            { "name": "v2.0.0-rc.1" },
+            { "name": "v1.10.0" },
+            { "name": "v1.2.0" },
+            { "name": "cli-v3.2.0" },
+            { "name": "cli-v3.1.0" }
+        ])))
+        .mount(&server)
+        .await;
+
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        no_proxy_client(),
+        Some("test-token".into()),
+        Duration::from_secs(5),
+    );
+
+    let fallback = gh
+        .fetch_latest("acme/tagonly", UpstreamKind::Release)
+        .await
+        .unwrap();
+    assert_eq!(fallback.version, "cli-v3.2.0");
+
+    let v_prefixed = gh
+        .latest_release_filtered("acme/tagonly", Some("v"), false)
+        .await
+        .unwrap();
+    assert_eq!(v_prefixed.version, "v1.10.0");
+
+    let with_pre = gh
+        .latest_tag_filtered("acme/tagonly", Some("v"), true)
+        .await
+        .unwrap();
+    assert_eq!(with_pre.version, "v2.0.0-rc.1");
 }
 
 #[tokio::test]

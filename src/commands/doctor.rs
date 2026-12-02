@@ -22,7 +22,7 @@ pub fn execute_doctor(cli: &Cli, output: OutputFormat, out: &mut dyn Write) -> R
         None => rows.push(DoctorRow {
             check: "github_token".to_string(),
             status: RowStatus::Warn,
-            details: "no token configured (set RELWATCH_GITHUB_TOKEN, GITHUB_TOKEN, or run `gh auth login`)".to_string(),
+            details: "no token configured (set RELWATCH_GITHUB_TOKEN, GITHUB_TOKEN, GH_TOKEN, or run `gh auth login`)".to_string(),
         }),
     }
 

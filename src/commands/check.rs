@@ -161,13 +161,29 @@ async fn lookup_target_upstream(
                 .repo
                 .as_deref()
                 .ok_or_else(|| "missing repo for GitHub target".to_string())?;
+            let prefix = target.tag_prefix.as_deref();
             let key = UpstreamKey {
-                provider: "github".to_string(),
+                provider: format!("github:{include_prereleases}:{}", prefix.unwrap_or("")),
                 identifier: repo.to_ascii_lowercase(),
                 mode,
             };
             cache
-                .get_or_fetch(key, || github.fetch_latest(repo, mode))
+                .get_or_fetch(key, || async move {
+                    match mode {
+                        UpstreamKind::Release => {
+                            github
+                                .latest_release_filtered(repo, prefix, include_prereleases)
+                                .await
+                        }
+                        UpstreamKind::Tag => {
+                            github
+                                .latest_tag_filtered(repo, prefix, include_prereleases)
+                                .await
+                        }
+                        UpstreamKind::Commit => github.fetch_latest(repo, mode).await,
+                        UpstreamKind::Oci => unreachable!(),
+                    }
+                })
                 .await
         }
     }
