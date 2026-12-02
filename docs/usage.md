@@ -27,6 +27,16 @@ relwatch check --group apps --node pve04
 relwatch check --output json --outdated-only --fail-on-outdated
 ```
 
+### `relwatch upgrade`
+
+Check targets and execute each `outdated` target's configured `upgrade_cmd` (prompts interactively for each command unless `-y`/`--yes` is passed; targets without `upgrade_cmd` are skipped with a note):
+
+```bash
+relwatch upgrade
+relwatch upgrade ripgrep zensical --yes
+relwatch upgrade --group apps --node pve04 --dry-run
+```
+
 ### `relwatch notify`
 
 Fetch unread (or `--all`) GitHub notifications filtered to `Release` reasons, match `repository.full_name` against configured targets (or opt into `--discover-local` to match `$PATH` binaries and `uv tool list` with inferred `upgrade_cmd` and `bin_path` visibility), probe installed versions, and optionally mark matched threads as read (`--mark-read` marks only `up-to-date` or `ahead` threads; `--mark-read-all` marks all matched threads unconditionally):

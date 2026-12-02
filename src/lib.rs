@@ -22,6 +22,7 @@ use commands::init::execute_init;
 use commands::list::execute_list;
 use commands::notify::{execute_notify, NotifyOptions};
 use commands::update::{run_self_update, SelfUpdateOptions};
+use commands::upgrade::{execute_upgrade, UpgradeOptions};
 use config::resolve_config;
 use error::{RelwatchError, Result};
 use probe::ProbeContext;
@@ -117,6 +118,33 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         concurrency: cfg.concurrency,
                         output: cfg.output,
                         outdated_only: cli.outdated_only,
+                        fail_on_outdated: cli.fail_on_outdated,
+                        fail_on_error: cli.fail_on_error,
+                        include_prereleases: cli.include_prereleases,
+                    },
+                    &probe_ctx,
+                    &github,
+                    &oci,
+                    out,
+                )
+                .await
+            }
+            Commands::Upgrade {
+                targets,
+                group,
+                node,
+                dry_run,
+                yes,
+            } => {
+                execute_upgrade(
+                    &cfg.targets,
+                    UpgradeOptions {
+                        targets,
+                        group: group.as_deref(),
+                        node: node.as_deref(),
+                        concurrency: cfg.concurrency,
+                        dry_run: *dry_run,
+                        yes: *yes,
                         fail_on_outdated: cli.fail_on_outdated,
                         fail_on_error: cli.fail_on_error,
                         include_prereleases: cli.include_prereleases,

@@ -50,10 +50,23 @@ fn cli_help_and_version() {
         .assert()
         .success()
         .stdout(predicate::str::contains("check"))
+        .stdout(predicate::str::contains("upgrade"))
         .stdout(predicate::str::contains("compose"))
         .stdout(predicate::str::contains("notify"))
         .stdout(predicate::str::contains("--fail-on-error"))
         .stdout(predicate::str::contains("Exit Codes:"));
+
+    let Some(mut upg_help_cmd) = relwatch_cmd() else {
+        return;
+    };
+    upg_help_cmd
+        .args(["upgrade", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--dry-run"))
+        .stdout(predicate::str::contains("--yes"))
+        .stdout(predicate::str::contains("--group"))
+        .stdout(predicate::str::contains("--node"));
 
     let Some(mut ver_cmd) = relwatch_cmd() else {
         return;

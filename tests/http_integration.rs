@@ -4,6 +4,7 @@ use relwatch::cli::OutputFormat;
 use relwatch::commands::check::{execute_check, CheckOptions};
 use relwatch::commands::compose::{execute_compose, ComposeOptions};
 use relwatch::commands::notify::{execute_notify, NotifyOptions};
+use relwatch::commands::upgrade::{execute_upgrade_with_io, UpgradeOptions};
 use relwatch::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig, UpstreamKind};
 use relwatch::error::RelwatchError;
 use relwatch::probe::http::HttpProbe;
@@ -1666,4 +1667,297 @@ async fn check_commit_upstream_shortens_sha_in_text_formats_and_keeps_full_in_js
     assert_eq!(rows[1]["installed"], other_installed_sha);
     assert_eq!(rows[1]["upstream"], full_upstream_sha);
     assert_eq!(rows[1]["status"], "outdated");
+}
+
+#[tokio::test]
+async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() {
+    use std::io::Cursor;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/up-with-cmd/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/up-no-cmd/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/current/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v1.0.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/installed-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("upgraded.flag");
+
+    let mut t_outdated_cmd = http_target(
+        "app-cmd",
+        "acme/up-with-cmd",
+        format!("{}/installed-1", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_outdated_cmd.aliases = vec!["cmd-alias".to_string()];
+    t_outdated_cmd.probe_spec.node = Some("pve04".to_string());
+    #[cfg(unix)]
+    {
+        t_outdated_cmd.upgrade_cmd = Some(format!("touch '{}'", marker.display()));
+    }
+    #[cfg(windows)]
+    {
+        t_outdated_cmd.upgrade_cmd = Some(format!("type nul > \"{}\"", marker.display()));
+    }
+
+    let mut t_outdated_nocmd = http_target(
+        "app-nocmd",
+        "acme/up-no-cmd",
+        format!("{}/installed-1", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_outdated_nocmd.group = Some("apps".to_string());
+    t_outdated_nocmd.probe_spec.node = Some("pve04".to_string());
+    t_outdated_nocmd.upgrade_cmd = None;
+
+    let mut t_uptodate = http_target(
+        "app-current",
+        "acme/current",
+        format!("{}/installed-1", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_uptodate.group = Some("other".to_string());
+    t_uptodate.probe_spec.node = Some("pve05".to_string());
+    t_uptodate.upgrade_cmd = Some("echo should-not-run".to_string());
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+    let targets = [t_outdated_cmd.clone(), t_outdated_nocmd, t_uptodate.clone()];
+
+    // 1. All up-to-date when filtered to app-current
+    let mut up_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &["app-current".to_string()],
+            group: None,
+            node: None,
+            concurrency: 4,
+            dry_run: false,
+            yes: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut up_out,
+    )
+    .await
+    .unwrap();
+    assert!(String::from_utf8(up_out)
+        .unwrap()
+        .contains("All checked targets are up to date."));
+
+    // 2. --dry-run prints commands without executing and skips targets missing upgrade_cmd
+    let mut dry_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &[],
+            group: Some("apps"),
+            node: Some("pve04"),
+            concurrency: 4,
+            dry_run: true,
+            yes: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut dry_out,
+    )
+    .await
+    .unwrap();
+    let dry_str = String::from_utf8(dry_out).unwrap();
+    assert!(dry_str.contains("Skipping app-nocmd (1.0.0 -> v2.0.0): no upgrade_cmd configured"));
+    assert!(dry_str.contains("[dry-run] app-cmd (1.0.0 -> v2.0.0):"));
+    assert!(!marker.exists());
+
+    // 3. Non-interactive without --yes errors before running any command
+    let mut nonint_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let err = execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &["cmd-alias".to_string()],
+            group: None,
+            node: None,
+            concurrency: 4,
+            dry_run: false,
+            yes: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut nonint_out,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("non-interactive"));
+    assert!(!marker.exists());
+
+    // 4. Interactive decline ("n") skips execution
+    let mut decline_out = Vec::new();
+    let mut decline_in = Cursor::new(b"n\n".to_vec());
+    execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &["cmd-alias".to_string()],
+            group: None,
+            node: None,
+            concurrency: 4,
+            dry_run: false,
+            yes: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut decline_in,
+        true,
+        &mut decline_out,
+    )
+    .await
+    .unwrap();
+    let decline_str = String::from_utf8(decline_out).unwrap();
+    assert!(decline_str.contains("Skipped app-cmd."));
+    assert!(decline_str.contains("Upgraded 0, skipped 1, failed 0."));
+    assert!(!marker.exists());
+
+    // 5. Interactive confirm ("y") executes via alias selector
+    let mut confirm_out = Vec::new();
+    let mut confirm_in = Cursor::new(b"y\n".to_vec());
+    execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &["cmd-alias".to_string()],
+            group: None,
+            node: None,
+            concurrency: 4,
+            dry_run: false,
+            yes: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut confirm_in,
+        true,
+        &mut confirm_out,
+    )
+    .await
+    .unwrap();
+    let confirm_str = String::from_utf8(confirm_out).unwrap();
+    assert!(confirm_str.contains("Upgraded app-cmd."));
+    assert!(confirm_str.contains("Upgraded 1, skipped 0, failed 0."));
+    assert!(marker.exists());
+
+    // 6. --yes executes actionable target and skips missing upgrade_cmd
+    std::fs::remove_file(&marker).unwrap();
+    let mut yes_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    execute_upgrade_with_io(
+        &targets,
+        UpgradeOptions {
+            targets: &[],
+            group: Some("apps"),
+            node: Some("pve04"),
+            concurrency: 4,
+            dry_run: false,
+            yes: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut yes_out,
+    )
+    .await
+    .unwrap();
+    let yes_str = String::from_utf8(yes_out).unwrap();
+    assert!(yes_str.contains("Skipping app-nocmd"));
+    assert!(yes_str.contains("Upgraded 1, skipped 1, failed 0."));
+    assert!(marker.exists());
+
+    // 7. Failing upgrade_cmd returns an error (exit code 1)
+    let mut t_fail = t_outdated_cmd;
+    t_fail.upgrade_cmd = Some("exit 1".to_string());
+    let mut fail_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let fail_err = execute_upgrade_with_io(
+        &[t_fail],
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 4,
+            dry_run: false,
+            yes: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut fail_out,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(fail_err.exit_code(), 1);
+    let fail_str = String::from_utf8(fail_out).unwrap();
+    assert!(fail_str.contains("Failed to upgrade app-cmd"));
+    assert!(fail_str.contains("Upgraded 0, skipped 0, failed 1."));
 }

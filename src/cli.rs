@@ -91,6 +91,28 @@ pub enum Commands {
         node: Option<String>,
     },
 
+    /// Check targets and run configured upgrade_cmd for outdated targets
+    Upgrade {
+        /// Specific target names or aliases to upgrade (checks all targets if omitted)
+        targets: Vec<String>,
+
+        /// Filter targets by group name
+        #[arg(short, long)]
+        group: Option<String>,
+
+        /// Filter targets by Proxmox node name
+        #[arg(long)]
+        node: Option<String>,
+
+        /// Print upgrade commands that would run without executing them
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Skip interactive confirmation prompts before executing upgrade commands
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
+    },
+
     /// Fetch GitHub release notifications and compare against installed targets
     Notify {
         /// Include already-read notifications instead of only unread notifications
@@ -311,5 +333,32 @@ mod tests {
     fn reject_invalid_output_format() {
         let res = Cli::try_parse_from(["relwatch", "--output", "xml", "list"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parse_upgrade_with_filters_dry_run_and_yes() {
+        let cli = Cli::try_parse_from([
+            "relwatch",
+            "upgrade",
+            "foo",
+            "--group",
+            "apps",
+            "--node",
+            "pve04",
+            "--dry-run",
+            "-y",
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Commands::Upgrade {
+                ref targets,
+                group: Some(ref g),
+                node: Some(ref n),
+                dry_run: true,
+                yes: true,
+            } if targets == &["foo".to_string()] && g == "apps" && n == "pve04"
+        ));
     }
 }

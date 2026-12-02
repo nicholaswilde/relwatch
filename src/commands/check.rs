@@ -28,27 +28,31 @@ pub struct CheckOptions<'a> {
     pub include_prereleases: bool,
 }
 
-/// Execute `relwatch check` against configured targets using injected clients/context.
-pub async fn execute_check(
-    all_targets: &[TargetConfig],
-    opts: CheckOptions<'_>,
+/// Evaluate configured targets concurrently and return paired `(target, CheckRow)` results.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_targets<'a>(
+    all_targets: &'a [TargetConfig],
+    targets: &[String],
+    group: Option<&str>,
+    node: Option<&str>,
+    concurrency: usize,
+    include_prereleases: bool,
     probe_ctx: &ProbeContext,
     github: &GitHubClient,
     oci: &OciClient,
-    out: &mut dyn Write,
-) -> Result<()> {
+) -> Vec<(&'a TargetConfig, CheckRow)> {
     let selected: Vec<&TargetConfig> = all_targets
         .iter()
         .filter(|t| {
-            if !opts.targets.is_empty() && !opts.targets.iter().any(|sel| t.matches_selector(sel)) {
+            if !targets.is_empty() && !targets.iter().any(|sel| t.matches_selector(sel)) {
                 return false;
             }
-            if let Some(g) = opts.group {
+            if let Some(g) = group {
                 if t.group.as_deref() != Some(g) {
                     return false;
                 }
             }
-            if let Some(n) = opts.node {
+            if let Some(n) = node {
                 if t.probe_spec.node.as_deref() != Some(n) {
                     return false;
                 }
@@ -57,7 +61,7 @@ pub async fn execute_check(
         })
         .collect();
 
-    let semaphore = Arc::new(Semaphore::new(opts.concurrency.max(1)));
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     let cache = Arc::new(UpstreamCache::new());
 
     let tasks = selected.into_iter().map(|target| {
@@ -69,17 +73,20 @@ pub async fn execute_check(
                 .await
                 .map_err(|e| format!("semaphore closed: {e}"));
             if let Err(err) = _permit {
-                return CheckRow {
-                    name: target.name.clone(),
-                    group: target.group.clone().unwrap_or_default(),
-                    node: target.probe_spec.node.clone(),
-                    vmid: target.probe_spec.vmid,
-                    upstream_kind: target.upstream,
-                    installed: "-".to_string(),
-                    upstream: "-".to_string(),
-                    status: RowStatus::Error,
-                    notes: err,
-                };
+                return (
+                    target,
+                    CheckRow {
+                        name: target.name.clone(),
+                        group: target.group.clone().unwrap_or_default(),
+                        node: target.probe_spec.node.clone(),
+                        vmid: target.probe_spec.vmid,
+                        upstream_kind: target.upstream,
+                        installed: "-".to_string(),
+                        upstream: "-".to_string(),
+                        status: RowStatus::Error,
+                        notes: err,
+                    },
+                );
             }
 
             let target_ctx = target
@@ -87,18 +94,45 @@ pub async fn execute_check(
                 .map(|secs| probe_ctx.with_timeout(Duration::from_secs(secs)));
             let probe_fut = probe_target(target, target_ctx.as_ref().unwrap_or(probe_ctx));
             let upstream_fut =
-                lookup_target_upstream(target, opts.include_prereleases, &cache, github, oci);
+                lookup_target_upstream(target, include_prereleases, &cache, github, oci);
             let (probe_res, upstream_res) = tokio::join!(probe_fut, upstream_fut);
 
-            build_check_row(
+            let row = build_check_row(
                 target,
                 probe_res.map(|v| v.version),
                 upstream_res.map(|u| u.version),
-            )
+            );
+            (target, row)
         }
     });
 
-    let all_rows = join_all(tasks).await;
+    join_all(tasks).await
+}
+
+/// Execute `relwatch check` against configured targets using injected clients/context.
+pub async fn execute_check(
+    all_targets: &[TargetConfig],
+    opts: CheckOptions<'_>,
+    probe_ctx: &ProbeContext,
+    github: &GitHubClient,
+    oci: &OciClient,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let all_rows: Vec<CheckRow> = evaluate_targets(
+        all_targets,
+        opts.targets,
+        opts.group,
+        opts.node,
+        opts.concurrency,
+        opts.include_prereleases,
+        probe_ctx,
+        github,
+        oci,
+    )
+    .await
+    .into_iter()
+    .map(|(_, row)| row)
+    .collect();
     let has_errors = all_rows.iter().any(|r| r.status == RowStatus::Error);
     let has_outdated = all_rows
         .iter()
