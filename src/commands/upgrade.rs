@@ -211,6 +211,11 @@ fn finalize_exit_status(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn format_windows_cmd_arg(cmd: &str) -> String {
+    format!("\"{cmd}\"")
+}
+
 async fn run_upgrade_shell_command(cmd: &str) -> std::result::Result<(), String> {
     #[cfg(unix)]
     let mut command = {
@@ -221,7 +226,7 @@ async fn run_upgrade_shell_command(cmd: &str) -> std::result::Result<(), String>
     #[cfg(windows)]
     let mut command = {
         let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
+        c.args(["/S", "/C"]).raw_arg(format_windows_cmd_arg(cmd));
         c
     };
     command.kill_on_drop(true);
@@ -234,5 +239,25 @@ async fn run_upgrade_shell_command(cmd: &str) -> std::result::Result<(), String>
         Ok(())
     } else {
         Err(format!("exited with status {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_windows_cmd_arg;
+
+    #[test]
+    fn windows_cmd_arg_preserves_embedded_quotes_without_backslash_escaping() {
+        assert_eq!(
+            format_windows_cmd_arg(
+                r#"type nul > "C:\Users\runneradmin\AppData\Local\Temp\upgraded.flag""#
+            ),
+            r#""type nul > "C:\Users\runneradmin\AppData\Local\Temp\upgraded.flag"""#
+        );
+        assert_eq!(
+            format_windows_cmd_arg(r#""C:\Program Files\App\tool.exe" --upgrade"#),
+            r#"""C:\Program Files\App\tool.exe" --upgrade""#
+        );
+        assert_eq!(format_windows_cmd_arg("exit 1"), r#""exit 1""#);
     }
 }
