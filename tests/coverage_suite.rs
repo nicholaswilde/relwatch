@@ -558,11 +558,11 @@ async fn local_ssh_and_probe_fallback_coverage() {
     );
     assert!(parse_brew_versions("ripgrep\n").is_none());
 
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(3),
-        pve_exec: PveExecMode::SshPct,
-        http_client: no_proxy_client(),
-    };
+    let ctx = ProbeContext::new(
+        Duration::from_secs(3),
+        PveExecMode::SshPct,
+        no_proxy_client(),
+    );
 
     #[cfg(unix)]
     {
@@ -590,11 +590,11 @@ async fn local_ssh_and_probe_fallback_coverage() {
         };
         assert!(p_nomatch.probe(&ctx).await.is_err());
 
-        let short_ctx = ProbeContext {
-            timeout: Duration::from_millis(50),
-            pve_exec: PveExecMode::SshPct,
-            http_client: no_proxy_client(),
-        };
+        let short_ctx = ProbeContext::new(
+            Duration::from_millis(50),
+            PveExecMode::SshPct,
+            no_proxy_client(),
+        );
         let p_timeout = LocalProbe {
             name: "slow".into(),
             bin: "sh".into(),
@@ -702,11 +702,11 @@ async fn local_ssh_and_probe_fallback_coverage() {
         cmd: vec!["true".into()],
         regex: None,
     };
-    let tiny_ctx = ProbeContext {
-        timeout: Duration::from_millis(50),
-        pve_exec: PveExecMode::Pvectl,
-        http_client: no_proxy_client(),
-    };
+    let tiny_ctx = ProbeContext::new(
+        Duration::from_millis(50),
+        PveExecMode::Pvectl,
+        no_proxy_client(),
+    );
     assert!(ssh_p.probe(&tiny_ctx).await.is_err());
     assert!(pct_p.probe(&tiny_ctx).await.is_err());
     let _ = build_pct_command(
@@ -754,11 +754,11 @@ async fn http_probe_error_and_edge_cases() {
         .mount(&server)
         .await;
 
-    let ctx = ProbeContext {
-        timeout: Duration::from_millis(100),
-        pve_exec: PveExecMode::SshPct,
-        http_client: no_proxy_client(),
-    };
+    let ctx = ProbeContext::new(
+        Duration::from_millis(100),
+        PveExecMode::SshPct,
+        no_proxy_client(),
+    );
 
     let html = HttpProbe {
         url: format!("{}/html", server.uri()),
@@ -1099,11 +1099,7 @@ async fn commands_check_compose_notify_filters_and_errors() {
         .await;
 
     let client = no_proxy_client();
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(5),
-        pve_exec: PveExecMode::SshPct,
-        http_client: client.clone(),
-    };
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
     let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
     let oci = OciClient::new(client, Duration::from_secs(5))
         .with_registry_override("ghcr.io", server.uri());

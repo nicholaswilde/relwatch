@@ -92,11 +92,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
     let token = resolve_github_token(cli.token.as_deref()).map(|(tok, _)| tok);
     let github = GitHubClient::new(http_client.clone(), token, timeout);
     let oci = OciClient::new(http_client.clone(), timeout);
-    let probe_ctx = ProbeContext {
-        timeout,
-        pve_exec: cfg.pve_exec,
-        http_client,
-    };
+    let probe_ctx = ProbeContext::new(timeout, cfg.pve_exec, http_client);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

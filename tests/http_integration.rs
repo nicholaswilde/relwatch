@@ -213,11 +213,7 @@ async fn github_notifications_matching_fallback_and_mark_read() {
         Some("tok".into()),
         Duration::from_secs(5),
     );
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(5),
-        pve_exec: PveExecMode::SshPct,
-        http_client: client,
-    };
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client);
 
     let targets = vec![http_target(
         "homepage",
@@ -346,11 +342,7 @@ async fn http_probe_json_pointer_and_check_dedup_plus_fault_isolation() {
         .await;
 
     let client = no_proxy_client();
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(5),
-        pve_exec: PveExecMode::SshPct,
-        http_client: client.clone(),
-    };
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
 
     let json_probe = HttpProbe {
         url: format!("{}/app1/version", server.uri()),
@@ -772,11 +764,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
         Some("tok".into()),
         Duration::from_secs(5),
     );
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(5),
-        pve_exec: PveExecMode::SshPct,
-        http_client: client,
-    };
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client);
 
     let targets = vec![
         http_target(
@@ -904,11 +892,7 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
         .await;
 
     let client = no_proxy_client();
-    let ctx = ProbeContext {
-        timeout: Duration::from_secs(5),
-        pve_exec: PveExecMode::SshPct,
-        http_client: client.clone(),
-    };
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
     let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
     let oci = OciClient::new(client, Duration::from_secs(5))
         .with_registry_override("ghcr.io", server.uri());

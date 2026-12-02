@@ -5,7 +5,10 @@ pub mod ssh;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::OnceCell;
 
 use crate::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig};
 
@@ -25,6 +28,60 @@ pub struct ProbeContext {
     pub timeout: Duration,
     pub pve_exec: PveExecMode,
     pub http_client: reqwest::Client,
+    uv_tool_cache: Arc<OnceCell<Vec<local::UvToolEntry>>>,
+}
+
+impl ProbeContext {
+    /// Construct a new `ProbeContext` with an empty per-run `uv tool list` cache.
+    pub fn new(timeout: Duration, pve_exec: PveExecMode, http_client: reqwest::Client) -> Self {
+        Self {
+            timeout,
+            pve_exec,
+            http_client,
+            uv_tool_cache: Arc::new(OnceCell::new()),
+        }
+    }
+
+    /// Return a clone with an overridden timeout while sharing cached per-run state.
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            timeout,
+            pve_exec: self.pve_exec,
+            http_client: self.http_client.clone(),
+            uv_tool_cache: Arc::clone(&self.uv_tool_cache),
+        }
+    }
+
+    /// Pre-populate the cached `uv tool list` entries (for deterministic testing).
+    pub fn with_uv_tools(self, entries: Vec<local::UvToolEntry>) -> Self {
+        let cell = OnceCell::new();
+        let _ = cell.set(entries);
+        Self {
+            uv_tool_cache: Arc::new(cell),
+            ..self
+        }
+    }
+
+    /// Return parsed `uv tool list` entries, executing `uv tool list` at most once per run.
+    pub async fn uv_tools(&self) -> &[local::UvToolEntry] {
+        self.uv_tools_with(|| async {
+            let args = vec!["tool".to_string(), "list".to_string()];
+            match local::run_command_capture("uv", &args, self.timeout, true).await {
+                Ok(out) => local::parse_uv_tool_entries(&out),
+                Err(_) => Vec::new(),
+            }
+        })
+        .await
+    }
+
+    /// Populate and return cached `uv tool list` entries using a caller-supplied loader.
+    pub async fn uv_tools_with<F, Fut>(&self, loader: F) -> &[local::UvToolEntry]
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Vec<local::UvToolEntry>>,
+    {
+        self.uv_tool_cache.get_or_init(loader).await.as_slice()
+    }
 }
 
 /// Trait implemented by installed-version probes.
