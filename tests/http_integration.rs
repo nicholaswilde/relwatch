@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use relwatch::cli::OutputFormat;
 use relwatch::commands::check::{execute_check, CheckOptions};
+use relwatch::commands::compose::{execute_compose, ComposeOptions};
 use relwatch::commands::notify::{execute_notify, NotifyOptions};
 use relwatch::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig, UpstreamKind};
 use relwatch::error::RelwatchError;
@@ -388,6 +389,7 @@ async fn http_probe_json_pointer_and_check_dedup_plus_fault_isolation() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: true,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -402,4 +404,178 @@ async fn http_probe_json_pointer_and_check_dedup_plus_fault_isolation() {
     assert_eq!(rows[0]["status"], "outdated");
     assert_eq!(rows[1]["name"], "app-err");
     assert_eq!(rows[1]["status"], "error");
+}
+
+#[tokio::test]
+async fn oci_link_pagination_page_cap_and_prerelease_filtering() {
+    let server = MockServer::start().await;
+
+    // 1. Multi-page Link pagination with ?n=1000 and bearer token reuse across pages.
+    Mock::given(method("GET"))
+        .and(path("/v2/activepieces/activepieces/tags/list"))
+        .and(query_param("n", "1000"))
+        .and(query_param("last", "0.30.0"))
+        .and(header("Authorization", "Bearer ghcr-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "activepieces/activepieces",
+            "tags": ["0.31.0", "0.71.2", "pr-638"]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/activepieces/activepieces/tags/list"))
+        .and(query_param("n", "1000"))
+        .and(header("Authorization", "Bearer ghcr-tok"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    "</v2/activepieces/activepieces/tags/list?last=0.30.0&n=1000>; rel=\"next\"",
+                )
+                .set_body_json(serde_json::json!({
+                    "name": "activepieces/activepieces",
+                    "tags": ["0.1.0", "0.30.0"]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/activepieces/activepieces/tags/list"))
+        .and(query_param("n", "1000"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(
+                    "Bearer realm=\"{}/token\",service=\"ghcr.io\",scope=\"repository:activepieces/activepieces:pull\"",
+                    server.uri()
+                ),
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .and(query_param("service", "ghcr.io"))
+        .and(query_param(
+            "scope",
+            "repository:activepieces/activepieces:pull",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "ghcr-tok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Max-page cap guard (3-page chain capped at 2 pages).
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/capped/tags/list"))
+        .and(query_param("page", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["9.9.9"]
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/capped/tags/list"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "</v2/acme/capped/tags/list?page=3>; rel=\"next\"")
+                .set_body_json(serde_json::json!({
+                    "tags": ["1.2.0"]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/capped/tags/list"))
+        .and(query_param("n", "1000"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "</v2/acme/capped/tags/list?page=2>; rel=\"next\"")
+                .set_body_json(serde_json::json!({
+                    "tags": ["1.0.0"]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    // 3. Pre-release filtering vs opt-in & compose auto-prerelease.
+    Mock::given(method("GET"))
+        .and(path("/v2/browserless/chromium/tags/list"))
+        .and(query_param("n", "1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": [
+                "v2.28.0",
+                "v2.29.0-beta-7",
+                "v2.29.0-rc.1",
+                "0.7.6-nbxyz10",
+                "latest"
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", server.uri())
+        .with_max_pages(2);
+
+    let ap = oci
+        .latest_tag("ghcr.io", "activepieces/activepieces")
+        .await
+        .unwrap();
+    assert_eq!(ap.version, "0.71.2");
+
+    let capped = oci.latest_tag("ghcr.io", "acme/capped").await.unwrap();
+    assert_eq!(capped.version, "1.2.0");
+
+    let stable = oci
+        .latest_tag("ghcr.io", "browserless/chromium")
+        .await
+        .unwrap();
+    assert_eq!(stable.version, "v2.28.0");
+
+    let pre = oci
+        .latest_tag_with_prereleases("ghcr.io", "browserless/chromium", true)
+        .await
+        .unwrap();
+    assert_eq!(pre.version, "v2.29.0-rc.1");
+
+    // Compose auto-opts into prereleases when current tag is a prerelease.
+    let dir = tempfile::tempdir().unwrap();
+    let compose_file = dir.path().join("compose.yaml");
+    std::fs::write(
+        &compose_file,
+        "services:\n  chrome:\n    image: ghcr.io/browserless/chromium:v2.29.0-beta-5\n",
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    execute_compose(
+        ComposeOptions {
+            paths: &[compose_file],
+            ignore_floating: false,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            include_prereleases: false,
+        },
+        &oci,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(rows[0]["upstream"], "v2.29.0-rc.1");
+    assert_eq!(rows[0]["status"], "outdated");
 }

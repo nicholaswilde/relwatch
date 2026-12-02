@@ -37,6 +37,23 @@ pub fn has_non_release_prefix(tag: &str) -> bool {
     })
 }
 
+const PRERELEASE_MARKERS: &[&str] = &[
+    "alpha", "beta", "rc", "dev", "nightly", "test", "pre", "preview", "canary", "snapshot",
+    "unstable", "wip", "next",
+];
+
+/// Return `true` when `tag` contains a pre-release marker token (e.g. `-alpha`, `-beta`, `-rc`).
+pub fn is_prerelease_tag(tag: &str) -> bool {
+    tag.trim()
+        .to_ascii_lowercase()
+        .split(['-', '.', '_', '/'])
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let base = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+            PRERELEASE_MARKERS.contains(&base)
+        })
+}
+
 fn prefixed_version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z._-]*)[-_/][vV]?(\d+\.\d+.*)$").unwrap())
@@ -351,5 +368,42 @@ mod tests {
             Some("2026.1.2.3")
         );
         assert_eq!(extract_notification_version("New release available"), None);
+    }
+
+    #[test]
+    fn prerelease_tag_detection() {
+        for pre in [
+            "v2.29.0-beta-7",
+            "v1.3.0-rc.1",
+            "1.0.0-rc1",
+            "1.0.0-alpha.2",
+            "1.0.0-alpha2",
+            "1.0.0-dev.1",
+            "1.0.0-nightly-20250101",
+            "1.0.0-test",
+            "1.0.0-pre.1",
+            "1.0.0-preview2",
+            "1.0.0-canary",
+            "nightly-2024.10.22",
+        ] {
+            assert!(is_prerelease_tag(pre), "expected prerelease: {pre}");
+        }
+
+        for stable in [
+            "v1.10.0",
+            "0.7.6-nbxyz10",
+            "1.27.4-alpine",
+            "2024.10.22-7ca5933",
+            "1.2.3-arch",
+            "1.2.3-ls245",
+            "1.2.3-pg16",
+            "1.2.3-0.1",
+            "cli-v1.2.3",
+        ] {
+            assert!(
+                !is_prerelease_tag(stable),
+                "unexpected prerelease: {stable}"
+            );
+        }
     }
 }

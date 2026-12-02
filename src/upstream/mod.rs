@@ -70,3 +70,95 @@ impl UpstreamCache {
         cell.get_or_init(fetcher).await.clone()
     }
 }
+
+/// Extract and resolve the `rel="next"` URL from RFC 8288 `Link` response headers.
+pub fn parse_next_link(headers: &reqwest::header::HeaderMap, current_url: &str) -> Option<String> {
+    let base = url::Url::parse(current_url).ok()?;
+    for value in headers.get_all(reqwest::header::LINK) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.trim().split(';');
+            let Some(href_part) = parts.next().map(str::trim) else {
+                continue;
+            };
+            let Some(href) = href_part
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .map(str::trim)
+            else {
+                continue;
+            };
+
+            let is_next = parts.any(|param| {
+                let Some((k, v)) = param.trim().split_once('=') else {
+                    return false;
+                };
+                if !k.trim().eq_ignore_ascii_case("rel") {
+                    return false;
+                }
+                let unquoted = v.trim().trim_matches('"');
+                unquoted
+                    .split_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+            });
+
+            if is_next {
+                if let Ok(resolved) = base.join(href) {
+                    return Some(resolved.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, LINK};
+
+    #[test]
+    fn parse_next_link_handles_relative_absolute_and_multi_links() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            LINK,
+            HeaderValue::from_static(
+                r#"</v2/activepieces/activepieces/tags/list?last=0.30.0&n=1000>; rel="next""#,
+            ),
+        );
+        assert_eq!(
+            parse_next_link(
+                &headers,
+                "https://ghcr.io/v2/activepieces/activepieces/tags/list?n=1000"
+            )
+            .as_deref(),
+            Some("https://ghcr.io/v2/activepieces/activepieces/tags/list?last=0.30.0&n=1000")
+        );
+
+        let mut multi = HeaderMap::new();
+        multi.insert(
+            LINK,
+            HeaderValue::from_static(
+                r#"<https://api.github.com/notifications?page=1>; rel="prev", <https://api.github.com/notifications?page=3>; rel=next, <https://api.github.com/notifications?page=5>; rel="last""#,
+            ),
+        );
+        assert_eq!(
+            parse_next_link(&multi, "https://api.github.com/notifications?page=2").as_deref(),
+            Some("https://api.github.com/notifications?page=3")
+        );
+
+        let mut no_next = HeaderMap::new();
+        no_next.insert(
+            LINK,
+            HeaderValue::from_static(
+                r#"<https://api.github.com/notifications?page=1>; rel="prev""#,
+            ),
+        );
+        assert_eq!(
+            parse_next_link(&no_next, "https://api.github.com/notifications?page=2"),
+            None
+        );
+    }
+}

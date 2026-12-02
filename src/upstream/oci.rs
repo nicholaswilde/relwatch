@@ -7,12 +7,14 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::time::timeout;
 
-use crate::upstream::UpstreamRelease;
-use crate::version::{compare_version_order, has_non_release_prefix};
+use crate::upstream::{parse_next_link, UpstreamRelease};
+use crate::version::{compare_version_order, has_non_release_prefix, is_prerelease_tag};
 
 const IGNORED_TAGS: &[&str] = &[
     "latest", "edge", "nightly", "dev", "main", "master", "beta", "stable", "canary",
 ];
+const OCI_PAGE_SIZE: usize = 1000;
+const DEFAULT_MAX_OCI_PAGES: usize = 50;
 
 /// OCI Distribution v2 registry client (Docker Hub, GHCR, LSCR, Quay).
 #[derive(Clone, Debug)]
@@ -20,6 +22,7 @@ pub struct OciClient {
     client: reqwest::Client,
     timeout: Duration,
     registry_overrides: HashMap<String, String>,
+    max_pages: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,7 +42,13 @@ impl OciClient {
             client,
             timeout,
             registry_overrides: HashMap::new(),
+            max_pages: DEFAULT_MAX_OCI_PAGES,
         }
+    }
+
+    pub fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages.max(1);
+        self
     }
 
     pub fn with_registry_override(
@@ -61,23 +70,87 @@ impl OciClient {
         format!("https://{registry}")
     }
 
-    /// Look up the highest version tag for an OCI repository.
+    /// Look up the highest stable version tag for an OCI repository.
     pub async fn latest_tag(
         &self,
         registry: &str,
         repository: &str,
     ) -> Result<UpstreamRelease, String> {
-        let url = format!("{}/v2/{repository}/tags/list", self.base_url(registry));
-        let resp = timeout(
-            self.timeout,
-            self.client
-                .get(&url)
-                .header(USER_AGENT, "relwatch/0.1")
-                .send(),
-        )
-        .await
-        .map_err(|_| format!("OCI lookup timed out for {registry}/{repository}"))?
-        .map_err(|err| format!("OCI request failed for {registry}/{repository}: {err}"))?;
+        self.latest_tag_with_prereleases(registry, repository, false)
+            .await
+    }
+
+    /// Look up the highest version tag for an OCI repository, optionally including pre-releases.
+    pub async fn latest_tag_with_prereleases(
+        &self,
+        registry: &str,
+        repository: &str,
+        include_prereleases: bool,
+    ) -> Result<UpstreamRelease, String> {
+        let tags = self.fetch_tags(registry, repository).await?;
+        let best = select_highest_version_tag_filtered(&tags, include_prereleases)
+            .ok_or_else(|| format!("no version tags found for {registry}/{repository}"))?;
+
+        Ok(UpstreamRelease {
+            version: best,
+            url: None,
+            published_at: None,
+        })
+    }
+
+    /// Fetch paginated `/v2/{repository}/tags/list` pages following `Link: rel="next"`.
+    pub async fn fetch_tags(
+        &self,
+        registry: &str,
+        repository: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut url = format!(
+            "{}/v2/{repository}/tags/list?n={OCI_PAGE_SIZE}",
+            self.base_url(registry)
+        );
+        let mut all_tags = Vec::new();
+        let mut bearer_token: Option<String> = None;
+
+        for _ in 0..self.max_pages {
+            let resp = self
+                .get_tags_page(&url, registry, repository, &mut bearer_token)
+                .await?;
+            let next_link = parse_next_link(resp.headers(), &url);
+            let payload: TagsListResponse = resp.json().await.map_err(|err| {
+                format!("invalid OCI tags JSON for {registry}/{repository}: {err}")
+            })?;
+            let tags = payload.tags.unwrap_or_default();
+            let empty_page = tags.is_empty();
+            all_tags.extend(tags);
+
+            let Some(next) = next_link else {
+                break;
+            };
+            if empty_page || next == url {
+                break;
+            }
+            url = next;
+        }
+
+        Ok(all_tags)
+    }
+
+    async fn get_tags_page(
+        &self,
+        url: &str,
+        registry: &str,
+        repository: &str,
+        bearer_token: &mut Option<String>,
+    ) -> Result<reqwest::Response, String> {
+        let mut req = self.client.get(url).header(USER_AGENT, "relwatch/0.1");
+        if let Some(ref token) = bearer_token {
+            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+
+        let resp = timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| format!("OCI lookup timed out for {registry}/{repository}"))?
+            .map_err(|err| format!("OCI request failed for {registry}/{repository}: {err}"))?;
 
         let final_resp = if resp.status() == StatusCode::UNAUTHORIZED {
             let auth_header = resp
@@ -88,13 +161,14 @@ impl OciClient {
                     format!("OCI 401 without WWW-Authenticate for {registry}/{repository}")
                 })?
                 .to_string();
-            let bearer_token = self.fetch_bearer_token(&auth_header).await?;
+            let token = self.fetch_bearer_token(&auth_header).await?;
+            *bearer_token = Some(token.clone());
             timeout(
                 self.timeout,
                 self.client
-                    .get(&url)
+                    .get(url)
                     .header(USER_AGENT, "relwatch/0.1")
-                    .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
                     .send(),
             )
             .await
@@ -111,19 +185,7 @@ impl OciClient {
             ));
         }
 
-        let payload: TagsListResponse = final_resp
-            .json()
-            .await
-            .map_err(|err| format!("invalid OCI tags JSON for {registry}/{repository}: {err}"))?;
-        let tags = payload.tags.unwrap_or_default();
-        let best = select_highest_version_tag(&tags)
-            .ok_or_else(|| format!("no version tags found for {registry}/{repository}"))?;
-
-        Ok(UpstreamRelease {
-            version: best,
-            url: None,
-            published_at: None,
-        })
+        Ok(final_resp)
     }
 
     async fn fetch_bearer_token(&self, www_authenticate: &str) -> Result<String, String> {
@@ -179,8 +241,16 @@ pub fn parse_bearer_challenge(header: &str) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
-/// Choose the highest SemVer / dotted-numeric tag from an OCI tag list.
+/// Choose the highest stable SemVer / dotted-numeric tag from an OCI tag list.
 pub fn select_highest_version_tag(tags: &[String]) -> Option<String> {
+    select_highest_version_tag_filtered(tags, false)
+}
+
+/// Choose the highest SemVer / dotted-numeric tag from an OCI tag list, optionally allowing pre-releases.
+pub fn select_highest_version_tag_filtered(
+    tags: &[String],
+    include_prereleases: bool,
+) -> Option<String> {
     let mut candidates: Vec<&String> = tags
         .iter()
         .filter(|tag| {
@@ -191,6 +261,7 @@ pub fn select_highest_version_tag(tags: &[String]) -> Option<String> {
                 && !lower.ends_with(".sbom")
                 && !lower.starts_with("sha256-")
                 && !has_non_release_prefix(tag)
+                && (include_prereleases || !is_prerelease_tag(tag))
                 && tag.chars().any(|c| c.is_ascii_digit())
                 && compare_version_order(tag, tag, None).is_some()
         })
@@ -234,6 +305,24 @@ mod tests {
         assert_eq!(
             select_highest_version_tag(&tags).as_deref(),
             Some("v2.45.0")
+        );
+    }
+
+    #[test]
+    fn select_highest_tag_excludes_prereleases_by_default() {
+        let tags = vec![
+            "v2.28.0".to_string(),
+            "v2.29.0-beta-7".to_string(),
+            "v2.29.0-rc.1".to_string(),
+            "0.7.6-nbxyz10".to_string(),
+        ];
+        assert_eq!(
+            select_highest_version_tag(&tags).as_deref(),
+            Some("v2.28.0")
+        );
+        assert_eq!(
+            select_highest_version_tag_filtered(&tags, true).as_deref(),
+            Some("v2.29.0-rc.1")
         );
     }
 

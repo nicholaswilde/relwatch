@@ -13,7 +13,7 @@ use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::GitHubClient;
 use crate::upstream::oci::OciClient;
 use crate::upstream::{Upstream, UpstreamCache, UpstreamKey};
-use crate::version::compare_versions;
+use crate::version::{compare_versions, is_prerelease_tag};
 
 pub struct CheckOptions<'a> {
     pub targets: &'a [String],
@@ -23,6 +23,7 @@ pub struct CheckOptions<'a> {
     pub output: OutputFormat,
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
+    pub include_prereleases: bool,
 }
 
 /// Execute `relwatch check` against configured targets using injected clients/context.
@@ -77,7 +78,8 @@ pub async fn execute_check(
             }
 
             let probe_fut = probe_target(target, probe_ctx);
-            let upstream_fut = lookup_target_upstream(target, &cache, github, oci);
+            let upstream_fut =
+                lookup_target_upstream(target, opts.include_prereleases, &cache, github, oci);
             let (probe_res, upstream_res) = tokio::join!(probe_fut, upstream_fut);
 
             build_check_row(
@@ -118,6 +120,7 @@ pub async fn execute_check(
 
 async fn lookup_target_upstream(
     target: &TargetConfig,
+    include_prereleases: bool,
     cache: &UpstreamCache,
     github: &GitHubClient,
     oci: &OciClient,
@@ -131,13 +134,21 @@ async fn lookup_target_upstream(
                 .ok_or_else(|| "missing image/repo for OCI target".to_string())?;
             let parsed = parse_image_ref(raw_img)
                 .ok_or_else(|| format!("invalid OCI image reference: '{raw_img}'"))?;
+            let allow_prereleases =
+                include_prereleases || parsed.tag.as_deref().is_some_and(is_prerelease_tag);
             let key = UpstreamKey {
-                provider: "oci".to_string(),
+                provider: if allow_prereleases { "oci-pre" } else { "oci" }.to_string(),
                 identifier: format!("{}/{}", parsed.registry, parsed.repository),
                 mode: UpstreamKind::Oci,
             };
             cache
-                .get_or_fetch(key, || oci.latest_tag(&parsed.registry, &parsed.repository))
+                .get_or_fetch(key, || {
+                    oci.latest_tag_with_prereleases(
+                        &parsed.registry,
+                        &parsed.repository,
+                        allow_prereleases,
+                    )
+                })
                 .await
         }
         mode => {

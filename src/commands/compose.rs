@@ -12,7 +12,7 @@ use crate::output::{render_compose_rows, ComposeRow, RowStatus};
 use crate::probe::compose::scan_compose_files;
 use crate::upstream::oci::OciClient;
 use crate::upstream::{UpstreamCache, UpstreamKey};
-use crate::version::compare_versions;
+use crate::version::{compare_versions, is_prerelease_tag};
 
 pub struct ComposeOptions<'a> {
     pub paths: &'a [PathBuf],
@@ -21,6 +21,7 @@ pub struct ComposeOptions<'a> {
     pub output: OutputFormat,
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
+    pub include_prereleases: bool,
 }
 
 /// Execute `relwatch compose` to detect floating tags and compare against OCI upstream tags.
@@ -44,13 +45,21 @@ pub async fn execute_compose(
         let cache = Arc::clone(&cache);
         async move {
             let _permit = sem.acquire().await;
+            let allow_prereleases =
+                opts.include_prereleases || img.tag.as_deref().is_some_and(is_prerelease_tag);
             let key = UpstreamKey {
-                provider: "oci".to_string(),
+                provider: if allow_prereleases { "oci-pre" } else { "oci" }.to_string(),
                 identifier: format!("{}/{}", img.registry, img.repository),
                 mode: UpstreamKind::Oci,
             };
             let upstream_res = cache
-                .get_or_fetch(key, || oci.latest_tag(&img.registry, &img.repository))
+                .get_or_fetch(key, || {
+                    oci.latest_tag_with_prereleases(
+                        &img.registry,
+                        &img.repository,
+                        allow_prereleases,
+                    )
+                })
                 .await;
 
             let current_display = match (&img.tag, &img.digest) {
