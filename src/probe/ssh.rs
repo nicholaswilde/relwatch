@@ -141,6 +141,7 @@ pub async fn exec_remote(
         version,
         raw,
         source,
+        bin_path: None,
     })
 }
 

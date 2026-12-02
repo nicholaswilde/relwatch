@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -19,19 +21,31 @@ impl Probe for LocalProbe {
         ctx: &'a ProbeContext,
     ) -> BoxFuture<'a, Result<InstalledVersion, String>> {
         Box::pin(async move {
+            let resolved_path = ctx.resolve_binary(&self.bin);
+            let bin_path = resolved_path.as_ref().map(|p| p.display().to_string());
+            let exec_program = if ctx.has_path_override() {
+                resolved_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.bin.clone())
+            } else {
+                self.bin.clone()
+            };
+
             let custom_args = self.args.as_ref().map(|v| vec![v.clone()]);
             let arg_candidates = custom_args
                 .unwrap_or_else(|| vec![vec!["--version".to_string()], vec!["-V".to_string()]]);
 
             let mut last_err = String::new();
             for args in arg_candidates {
-                match run_command_capture(&self.bin, &args, ctx.timeout, false).await {
+                match run_command_capture(&exec_program, &args, ctx.timeout, false).await {
                     Ok(raw) => {
                         if let Some(version) = extract_version(&raw, self.regex.as_deref()) {
                             return Ok(InstalledVersion {
                                 version,
                                 raw,
                                 source: format!("local:{}", self.bin),
+                                bin_path,
                             });
                         }
                         last_err = format!("could not extract version from `{}` output", self.bin);
@@ -42,10 +56,16 @@ impl Probe for LocalProbe {
                 }
             }
 
-            if let Some(found) = lookup_uv_tool(ctx.uv_tools().await, &self.name, &self.bin) {
+            if let Some(mut found) = lookup_uv_tool(ctx.uv_tools().await, &self.name, &self.bin) {
+                if found.bin_path.is_none() {
+                    found.bin_path = bin_path;
+                }
                 return Ok(found);
             }
-            if let Some(found) = probe_brew(&self.name, &self.bin, ctx.timeout).await {
+            if let Some(mut found) = probe_brew(&self.name, &self.bin, ctx.timeout).await {
+                if found.bin_path.is_none() {
+                    found.bin_path = bin_path;
+                }
                 return Ok(found);
             }
 
@@ -144,6 +164,7 @@ pub fn lookup_uv_tool(entries: &[UvToolEntry], name: &str, bin: &str) -> Option<
                 version: entry.version.clone(),
                 raw: entry.raw.clone(),
                 source: "uv-tool".to_string(),
+                bin_path: None,
             });
         }
     }
@@ -167,7 +188,131 @@ pub fn parse_brew_versions(out: &str) -> Option<InstalledVersion> {
             version: ver.to_string(),
             raw: trimmed.to_string(),
             source: "brew".to_string(),
+            bin_path: None,
         })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve `bin` across an ordered list of PATH directories (preserving PATH shadowing order).
+pub fn resolve_binary_in_paths(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = PathBuf::from(trimmed);
+        return is_executable_file(&p).then_some(p);
+    }
+
+    for dir in dirs {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                let with_ext = dir.join(format!("{trimmed}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_path_upgrade_cmd(
+    path_str: &str,
+    name: &str,
+    bin: &str,
+    uv_tools: &[UvToolEntry],
+) -> Option<String> {
+    let norm = path_str.replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("linuxbrew") || norm.contains("homebrew") || norm.contains("/cellar/") {
+        return Some(format!("brew upgrade {name}"));
+    }
+    if norm.contains("/.cargo/bin/") {
+        return Some(format!("cargo install {name}"));
+    }
+    if let Some((_, rest)) = norm.split_once("/uv/tools/") {
+        let pkg = rest
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| matching_uv_package(uv_tools, name, bin))
+            .unwrap_or_else(|| name.to_string());
+        return Some(format!("uv tool upgrade {pkg}"));
+    }
+    None
+}
+
+fn matching_uv_package(entries: &[UvToolEntry], name: &str, bin: &str) -> Option<String> {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.package.eq_ignore_ascii_case(name)
+                || entry.package.eq_ignore_ascii_case(bin)
+                || entry
+                    .executables
+                    .iter()
+                    .any(|exe| exe.eq_ignore_ascii_case(name) || exe.eq_ignore_ascii_case(bin))
+        })
+        .map(|entry| entry.package.clone())
+}
+
+/// Infer an upgrade command from a resolved binary path, probe source, or `uv tool list` entries.
+pub fn infer_upgrade_cmd(
+    name: &str,
+    bin: &str,
+    bin_path: Option<&str>,
+    installed_source: Option<&str>,
+    uv_tools: &[UvToolEntry],
+) -> Option<String> {
+    if let Some(path) = bin_path {
+        if let Some(cmd) = classify_path_upgrade_cmd(path, name, bin, uv_tools) {
+            return Some(cmd);
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_str = canon.to_string_lossy();
+            if let Some(cmd) = classify_path_upgrade_cmd(&canon_str, name, bin, uv_tools) {
+                return Some(cmd);
+            }
+        }
+    }
+
+    if installed_source == Some("uv-tool") {
+        let pkg = matching_uv_package(uv_tools, name, bin).unwrap_or_else(|| name.to_string());
+        return Some(format!("uv tool upgrade {pkg}"));
+    }
+    if installed_source == Some("brew") {
+        return Some(format!("brew upgrade {name}"));
+    }
+    if let Some(pkg) = matching_uv_package(uv_tools, name, bin) {
+        return Some(format!("uv tool upgrade {pkg}"));
+    }
+
+    None
 }
 
 async fn probe_brew(name: &str, bin: &str, limit: std::time::Duration) -> Option<InstalledVersion> {
@@ -274,5 +419,91 @@ ruff v0.9.2
         let found = probe.probe(&ctx).await.unwrap();
         assert_eq!(found.version, "2.18.1");
         assert_eq!(found.source, "uv-tool");
+    }
+
+    #[test]
+    fn resolve_binary_and_infer_upgrade_cmd_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let brew_dir = dir.path().join("linuxbrew/bin");
+        let local_bin = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let brew_tool = brew_dir.join("fd");
+        let local_tool = local_bin.join("fd");
+        std::fs::write(&brew_tool, "#!/bin/sh\necho fd 10.2.0\n").unwrap();
+        std::fs::write(&local_tool, "#!/bin/sh\necho fd 9.0.0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&brew_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&local_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // First directory in PATH wins (shows shadowing clearly).
+        let resolved =
+            resolve_binary_in_paths("fd", &[local_bin.clone(), brew_dir.clone()]).unwrap();
+        assert_eq!(resolved, local_tool);
+
+        let resolved_brew = resolve_binary_in_paths("fd", &[brew_dir, local_bin]).unwrap();
+        assert_eq!(resolved_brew, brew_tool);
+
+        assert_eq!(
+            infer_upgrade_cmd(
+                "fd",
+                "fd",
+                Some("/home/linuxbrew/.linuxbrew/bin/fd"),
+                Some("local:fd"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade fd")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "ripgrep",
+                "rg",
+                Some("/opt/homebrew/bin/rg"),
+                Some("local:rg"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade ripgrep")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "relwatch",
+                "relwatch",
+                Some("/home/nick/.cargo/bin/relwatch"),
+                Some("local:relwatch"),
+                &[]
+            )
+            .as_deref(),
+            Some("cargo install relwatch")
+        );
+
+        let uv_entries = parse_uv_tool_entries("ansible-core v2.18.1\n- ansible-playbook\n");
+        assert_eq!(
+            infer_upgrade_cmd(
+                "ansible-playbook",
+                "ansible-playbook",
+                Some("/home/nick/.local/share/uv/tools/ansible-core/bin/ansible-playbook"),
+                Some("local:ansible-playbook"),
+                &uv_entries
+            )
+            .as_deref(),
+            Some("uv tool upgrade ansible-core")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "ansible-playbook",
+                "ansible-playbook",
+                None,
+                Some("uv-tool"),
+                &uv_entries
+            )
+            .as_deref(),
+            Some("uv tool upgrade ansible-core")
+        );
     }
 }

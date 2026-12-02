@@ -59,6 +59,7 @@ impl Probe for HttpProbe {
                     version,
                     raw,
                     source: self.url.clone(),
+                    bin_path: None,
                 });
             }
 
@@ -68,6 +69,7 @@ impl Probe for HttpProbe {
                 version,
                 raw: body.chars().take(120).collect(),
                 source: self.url.clone(),
+                bin_path: None,
             })
         })
     }

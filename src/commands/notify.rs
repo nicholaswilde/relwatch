@@ -8,9 +8,10 @@ use futures::future::join_all;
 use tokio::sync::Semaphore;
 
 use crate::cli::OutputFormat;
-use crate::config::TargetConfig;
+use crate::config::{ProbeKind, ProbeSpec, TargetConfig, UpstreamKind};
 use crate::error::{RelwatchError, Result};
 use crate::output::{render_notify_rows, NotifyRow, RowStatus};
+use crate::probe::local::{infer_upgrade_cmd, lookup_uv_tool};
 use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::{GitHubClient, NotificationThread};
 use crate::version::{compare_version_order, compare_versions};
@@ -20,6 +21,7 @@ pub struct NotifyOptions<'a> {
     pub group: Option<&'a str>,
     pub mark_read: bool,
     pub mark_read_all: bool,
+    pub discover_local: bool,
     pub concurrency: usize,
     pub output: OutputFormat,
     pub outdated_only: bool,
@@ -61,6 +63,46 @@ fn should_replace_candidate(
     }
 }
 
+async fn resolve_notify_upgrade_cmd(
+    target: &TargetConfig,
+    bin_path: Option<&str>,
+    installed_source: Option<&str>,
+    probe_ctx: &ProbeContext,
+) -> String {
+    if let Some(ref explicit) = target.upgrade_cmd {
+        if !explicit.trim().is_empty() {
+            return explicit.clone();
+        }
+    }
+    if target.probe_spec.probe != ProbeKind::Local {
+        return String::new();
+    }
+    let bin = target
+        .probe_spec
+        .bin
+        .as_deref()
+        .unwrap_or(target.name.as_str());
+    if installed_source != Some("uv-tool") {
+        if let Some(cmd) = infer_upgrade_cmd(&target.name, bin, bin_path, installed_source, &[]) {
+            return cmd;
+        }
+    }
+    let uv_tools = probe_ctx.uv_tools().await;
+    infer_upgrade_cmd(&target.name, bin, bin_path, installed_source, uv_tools).unwrap_or_default()
+}
+
+fn local_bin_path(target: &TargetConfig, probe_ctx: &ProbeContext) -> Option<String> {
+    if target.probe_spec.probe != ProbeKind::Local {
+        return None;
+    }
+    target
+        .probe_spec
+        .bin
+        .as_deref()
+        .and_then(|bin| probe_ctx.resolve_binary(bin))
+        .map(|p| p.display().to_string())
+}
+
 /// Execute `relwatch notify` to match GitHub release notifications against installed targets.
 pub async fn execute_notify(
     all_targets: &[TargetConfig],
@@ -69,18 +111,19 @@ pub async fn execute_notify(
     github: &GitHubClient,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let mut all_configured_repos: HashSet<String> = HashSet::new();
+    let mut effective_targets: Vec<TargetConfig> = all_targets.to_vec();
     let mut targets_by_repo: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, target) in all_targets.iter().enumerate() {
-        if let Some(g) = opts.group {
-            if target.group.as_deref() != Some(g) {
-                continue;
-            }
-        }
+    for (idx, target) in effective_targets.iter().enumerate() {
         if let Some(ref repo) = target.repo {
-            targets_by_repo
-                .entry(repo.to_ascii_lowercase())
-                .or_default()
-                .push(idx);
+            let repo_key = repo.to_ascii_lowercase();
+            all_configured_repos.insert(repo_key.clone());
+            if opts
+                .group
+                .is_none_or(|g| target.group.as_deref() == Some(g))
+            {
+                targets_by_repo.entry(repo_key).or_default().push(idx);
+            }
         }
     }
 
@@ -88,6 +131,66 @@ pub async fn execute_notify(
         .fetch_release_threads(opts.all)
         .await
         .map_err(RelwatchError::Upstream)?;
+
+    if opts.discover_local && opts.group.is_none_or(|g| g == "local") {
+        let mut discovered_repos: HashSet<String> = HashSet::new();
+        for thread in &threads {
+            let repo_key = thread.repository.full_name.to_ascii_lowercase();
+            if all_configured_repos.contains(&repo_key)
+                || !discovered_repos.insert(repo_key.clone())
+            {
+                continue;
+            }
+            let Some(repo_name) = thread
+                .repository
+                .full_name
+                .split('/')
+                .nth(1)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lower_name = repo_name.to_ascii_lowercase();
+            let matched_bin = if probe_ctx.resolve_binary(repo_name).is_some() {
+                Some(repo_name.to_string())
+            } else if lower_name != repo_name && probe_ctx.resolve_binary(&lower_name).is_some() {
+                Some(lower_name)
+            } else {
+                let uv_tools = probe_ctx.uv_tools().await;
+                lookup_uv_tool(uv_tools, repo_name, repo_name).map(|_| repo_name.to_string())
+            };
+
+            if let Some(bin_name) = matched_bin {
+                let idx = effective_targets.len();
+                effective_targets.push(TargetConfig {
+                    name: bin_name.clone(),
+                    aliases: Vec::new(),
+                    group: Some("local".to_string()),
+                    repo: Some(thread.repository.full_name.clone()),
+                    image: None,
+                    upstream: UpstreamKind::Release,
+                    tag_prefix: None,
+                    probe_spec: ProbeSpec {
+                        probe: ProbeKind::Local,
+                        bin: Some(bin_name),
+                        args: None,
+                        host: None,
+                        user: None,
+                        node: None,
+                        vmid: None,
+                        cmd: None,
+                        url: None,
+                        regex: None,
+                        json_pointer: None,
+                    },
+                    timeout_secs: None,
+                    upgrade_cmd: None,
+                    fallback_probe: None,
+                });
+                targets_by_repo.entry(repo_key).or_default().push(idx);
+            }
+        }
+    }
 
     let matched_threads: Vec<NotificationThread> = threads
         .into_iter()
@@ -121,7 +224,7 @@ pub async fn execute_notify(
                 if version_res.is_ok() {
                     push_unique_id(&mut entry.resolved_thread_ids, &thread.id);
                 }
-                let tag_prefix = all_targets[target_idx].tag_prefix.as_deref();
+                let tag_prefix = effective_targets[target_idx].tag_prefix.as_deref();
                 if should_replace_candidate(
                     &entry.best_version,
                     &entry.best_updated_at,
@@ -155,7 +258,7 @@ pub async fn execute_notify(
 
     let probe_tasks = deduped.into_iter().map(|entry| {
         let sem = Arc::clone(&semaphore);
-        let target = &all_targets[entry.target_idx];
+        let target = &effective_targets[entry.target_idx];
         async move {
             let node = target.probe_spec.node.clone();
             let vmid = target.probe_spec.vmid;
@@ -173,39 +276,66 @@ pub async fn execute_notify(
                                 target.upstream,
                                 target.tag_prefix.as_deref(),
                             );
+                            let bin_path = installed.bin_path.clone();
+                            let upgrade_cmd = resolve_notify_upgrade_cmd(
+                                target,
+                                bin_path.as_deref(),
+                                Some(installed.source.as_str()),
+                                probe_ctx,
+                            )
+                            .await;
                             NotifyRow {
                                 name: target.name.clone(),
                                 repo: entry.repo_full_name,
                                 node,
                                 vmid,
+                                bin_path,
                                 installed: installed.version,
                                 notified: version,
                                 status: RowStatus::from(cmp),
-                                upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
+                                upgrade_cmd,
                             }
                         }
-                        Err(err) => NotifyRow {
-                            name: target.name.clone(),
-                            repo: entry.repo_full_name,
-                            node,
-                            vmid,
-                            installed: format!("error: {err}"),
-                            notified: version,
-                            status: RowStatus::Error,
-                            upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
-                        },
+                        Err(err) => {
+                            let bin_path = local_bin_path(target, probe_ctx);
+                            let upgrade_cmd = resolve_notify_upgrade_cmd(
+                                target,
+                                bin_path.as_deref(),
+                                None,
+                                probe_ctx,
+                            )
+                            .await;
+                            NotifyRow {
+                                name: target.name.clone(),
+                                repo: entry.repo_full_name,
+                                node,
+                                vmid,
+                                bin_path,
+                                installed: format!("error: {err}"),
+                                notified: version,
+                                status: RowStatus::Error,
+                                upgrade_cmd,
+                            }
+                        }
                     }
                 }
-                Err(err) => NotifyRow {
-                    name: target.name.clone(),
-                    repo: entry.repo_full_name,
-                    node,
-                    vmid,
-                    installed: "-".to_string(),
-                    notified: format!("error: {err}"),
-                    status: RowStatus::Error,
-                    upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
-                },
+                Err(err) => {
+                    let bin_path = local_bin_path(target, probe_ctx);
+                    let upgrade_cmd =
+                        resolve_notify_upgrade_cmd(target, bin_path.as_deref(), None, probe_ctx)
+                            .await;
+                    NotifyRow {
+                        name: target.name.clone(),
+                        repo: entry.repo_full_name,
+                        node,
+                        vmid,
+                        bin_path,
+                        installed: "-".to_string(),
+                        notified: format!("error: {err}"),
+                        status: RowStatus::Error,
+                        upgrade_cmd,
+                    }
+                }
             };
             (row, entry.all_thread_ids, entry.resolved_thread_ids)
         }

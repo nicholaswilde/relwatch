@@ -4,6 +4,7 @@ pub mod local;
 pub mod ssh;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +21,7 @@ pub struct InstalledVersion {
     pub version: String,
     pub raw: String,
     pub source: String,
+    pub bin_path: Option<String>,
 }
 
 /// Shared execution context passed to probes.
@@ -29,6 +31,7 @@ pub struct ProbeContext {
     pub pve_exec: PveExecMode,
     pub http_client: reqwest::Client,
     uv_tool_cache: Arc<OnceCell<Vec<local::UvToolEntry>>>,
+    path_override: Option<Vec<PathBuf>>,
 }
 
 impl ProbeContext {
@@ -39,6 +42,7 @@ impl ProbeContext {
             pve_exec,
             http_client,
             uv_tool_cache: Arc::new(OnceCell::new()),
+            path_override: None,
         }
     }
 
@@ -49,6 +53,7 @@ impl ProbeContext {
             pve_exec: self.pve_exec,
             http_client: self.http_client.clone(),
             uv_tool_cache: Arc::clone(&self.uv_tool_cache),
+            path_override: self.path_override.clone(),
         }
     }
 
@@ -59,6 +64,29 @@ impl ProbeContext {
         Self {
             uv_tool_cache: Arc::new(cell),
             ..self
+        }
+    }
+
+    /// Override `$PATH` lookup directories (for deterministic testing without mutating global env).
+    pub fn with_path_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.path_override = Some(dirs);
+        self
+    }
+
+    /// Return `true` when `$PATH` lookup directories were explicitly overridden.
+    pub fn has_path_override(&self) -> bool {
+        self.path_override.is_some()
+    }
+
+    /// Resolve a binary name against `path_override` (if set) or `$PATH`.
+    pub fn resolve_binary(&self, bin: &str) -> Option<PathBuf> {
+        match self.path_override {
+            Some(ref dirs) => local::resolve_binary_in_paths(bin, dirs),
+            None => {
+                let path_var = std::env::var_os("PATH")?;
+                let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+                local::resolve_binary_in_paths(bin, &dirs)
+            }
         }
     }
 

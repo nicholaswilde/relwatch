@@ -108,6 +108,10 @@ pub enum Commands {
         /// Mark all matched GitHub notifications as read unconditionally (including outdated or errored)
         #[arg(long, default_value_t = false)]
         mark_read_all: bool,
+
+        /// Discover and compare locally installed tools on $PATH or `uv tool list` matching release notifications
+        #[arg(long, default_value_t = false)]
+        discover_local: bool,
     },
 
     /// Scan Docker Compose files for floating tags and check upstream OCI tags
@@ -231,10 +235,13 @@ mod tests {
                 group: Some(ref g),
                 mark_read: true,
                 mark_read_all: false,
+                discover_local: false,
             } if g == "apps"
         ));
 
-        let notify_all = Cli::try_parse_from(["relwatch", "notify", "--mark-read-all"]).unwrap();
+        let notify_all =
+            Cli::try_parse_from(["relwatch", "notify", "--mark-read-all", "--discover-local"])
+                .unwrap();
         assert!(matches!(
             notify_all.command,
             Commands::Notify {
@@ -242,6 +249,7 @@ mod tests {
                 group: None,
                 mark_read: false,
                 mark_read_all: true,
+                discover_local: true,
             }
         ));
 

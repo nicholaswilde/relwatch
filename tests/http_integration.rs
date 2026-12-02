@@ -282,6 +282,7 @@ async fn github_notifications_matching_fallback_and_mark_read() {
             group: None,
             mark_read: true,
             mark_read_all: false,
+            discover_local: false,
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -856,6 +857,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             group: None,
             mark_read: true,
             mark_read_all: false,
+            discover_local: false,
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -891,6 +893,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             group: None,
             mark_read: false,
             mark_read_all: true,
+            discover_local: false,
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -1021,6 +1024,7 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
             group: None,
             mark_read: false,
             mark_read_all: false,
+            discover_local: false,
             concurrency: 2,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -1376,4 +1380,163 @@ services:
     let floating = arr.iter().find(|r| r["service"] == "db_floating").unwrap();
     assert_eq!(floating["upstream"], "2.18.0-pg16");
     assert_eq!(floating["status"], "floating");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
+    use relwatch::probe::local::parse_uv_tool_entries;
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "n-brew",
+                "reason": "release",
+                "subject": { "title": "v2.0.0", "type": "Release" },
+                "repository": { "full_name": "acme/mybrewtool" }
+            },
+            {
+                "id": "n-cargo",
+                "reason": "release",
+                "subject": { "title": "v1.5.0", "type": "Release" },
+                "repository": { "full_name": "acme/mycargotool" }
+            },
+            {
+                "id": "n-uv",
+                "reason": "release",
+                "subject": { "title": "v0.9.5", "type": "Release" },
+                "repository": { "full_name": "astral-sh/ruff" }
+            },
+            {
+                "id": "n-apps",
+                "reason": "release",
+                "subject": { "title": "v3.1.0", "type": "Release" },
+                "repository": { "full_name": "acme/webapp" }
+            },
+            {
+                "id": "n-missing",
+                "reason": "release",
+                "subject": { "title": "v9.9.9", "type": "Release" },
+                "repository": { "full_name": "acme/not-installed-anywhere" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe/webapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("3.0.0"))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let brew_bin = dir.path().join("linuxbrew/bin");
+    let cargo_bin = dir.path().join(".cargo/bin");
+    std::fs::create_dir_all(&brew_bin).unwrap();
+    std::fs::create_dir_all(&cargo_bin).unwrap();
+
+    let brew_exe = brew_bin.join("mybrewtool");
+    std::fs::write(&brew_exe, "#!/bin/sh\necho mybrewtool 1.0.0\n").unwrap();
+    std::fs::set_permissions(&brew_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cargo_exe = cargo_bin.join("mycargotool");
+    std::fs::write(&cargo_exe, "#!/bin/sh\necho mycargotool 1.5.0\n").unwrap();
+    std::fs::set_permissions(&cargo_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Even if `webapp` exists in PATH, it's already configured under group = "apps" with explicit upgrade_cmd.
+    let shadow_webapp = brew_bin.join("webapp");
+    std::fs::write(&shadow_webapp, "#!/bin/sh\necho webapp 0.0.1\n").unwrap();
+    std::fs::set_permissions(&shadow_webapp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone())
+        .with_path_dirs(vec![brew_bin, cargo_bin])
+        .with_uv_tools(parse_uv_tool_entries("ruff v0.9.0\n- ruff\n"));
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client,
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+
+    let configured_app = http_target(
+        "webapp",
+        "acme/webapp",
+        format!("{}/probe/webapp", server.uri()),
+        UpstreamKind::Release,
+    );
+
+    let mut json_out = Vec::new();
+    execute_notify(
+        std::slice::from_ref(&configured_app),
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            discover_local: true,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+        },
+        &ctx,
+        &gh,
+        &mut json_out,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+
+    let brew_row = arr.iter().find(|r| r["name"] == "mybrewtool").unwrap();
+    assert_eq!(brew_row["installed"], "1.0.0");
+    assert_eq!(brew_row["status"], "outdated");
+    assert_eq!(brew_row["upgrade_cmd"], "brew upgrade mybrewtool");
+    assert_eq!(brew_row["bin_path"], brew_exe.display().to_string());
+
+    let cargo_row = arr.iter().find(|r| r["name"] == "mycargotool").unwrap();
+    assert_eq!(cargo_row["installed"], "1.5.0");
+    assert_eq!(cargo_row["status"], "up-to-date");
+    assert_eq!(cargo_row["upgrade_cmd"], "cargo install mycargotool");
+    assert_eq!(cargo_row["bin_path"], cargo_exe.display().to_string());
+
+    let uv_row = arr.iter().find(|r| r["name"] == "ruff").unwrap();
+    assert_eq!(uv_row["installed"], "0.9.0");
+    assert_eq!(uv_row["status"], "outdated");
+    assert_eq!(uv_row["upgrade_cmd"], "uv tool upgrade ruff");
+
+    let app_row = arr.iter().find(|r| r["name"] == "webapp").unwrap();
+    assert_eq!(app_row["installed"], "3.0.0");
+    assert_eq!(app_row["upgrade_cmd"], "upgrade webapp");
+
+    let mut table_out = Vec::new();
+    execute_notify(
+        std::slice::from_ref(&configured_app),
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            discover_local: true,
+            concurrency: 4,
+            output: OutputFormat::Table,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+        },
+        &ctx,
+        &gh,
+        &mut table_out,
+    )
+    .await
+    .unwrap();
+    let table_str = String::from_utf8(table_out).unwrap();
+    assert!(table_str.contains("BIN_PATH"));
+    assert!(table_str.contains(&brew_exe.display().to_string()));
 }

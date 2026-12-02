@@ -110,6 +110,8 @@ pub struct NotifyRow {
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vmid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bin_path: Option<String>,
     pub installed: String,
     pub notified: String,
     pub status: RowStatus,
@@ -211,6 +213,7 @@ pub fn render_notify_rows(
     out: &mut dyn Write,
 ) -> Result<()> {
     let show_location = rows.iter().any(|r| r.node.is_some() || r.vmid.is_some());
+    let show_bin_path = rows.iter().any(|r| r.bin_path.is_some());
     let table_rows: Vec<(Vec<String>, Option<RowStatus>)> = rows
         .iter()
         .map(|r| {
@@ -218,49 +221,28 @@ pub fn render_notify_rows(
             if show_location {
                 cols.push(format_location(r.node.as_deref(), r.vmid));
             }
-            cols.extend([
-                r.installed.clone(),
-                r.notified.clone(),
-                r.status.to_string(),
-                r.upgrade_cmd.clone(),
-            ]);
+            cols.push(r.installed.clone());
+            cols.push(r.notified.clone());
+            cols.push(r.status.to_string());
+            cols.push(r.upgrade_cmd.clone());
+            if show_bin_path {
+                cols.push(r.bin_path.clone().unwrap_or_default());
+            }
             (cols, Some(r.status))
         })
         .collect();
+
+    let mut headers = vec!["NAME", "REPO"];
     if show_location {
-        render_rows(
-            &[
-                "NAME",
-                "REPO",
-                "LOCATION",
-                "INSTALLED",
-                "NOTIFIED",
-                "STATUS",
-                "UPGRADE_CMD",
-            ],
-            rows,
-            &table_rows,
-            5,
-            format,
-            out,
-        )
-    } else {
-        render_rows(
-            &[
-                "NAME",
-                "REPO",
-                "INSTALLED",
-                "NOTIFIED",
-                "STATUS",
-                "UPGRADE_CMD",
-            ],
-            rows,
-            &table_rows,
-            4,
-            format,
-            out,
-        )
+        headers.push("LOCATION");
     }
+    let status_col = headers.len() + 2;
+    headers.extend(["INSTALLED", "NOTIFIED", "STATUS", "UPGRADE_CMD"]);
+    if show_bin_path {
+        headers.push("BIN_PATH");
+    }
+
+    render_rows(&headers, rows, &table_rows, status_col, format, out)
 }
 
 pub fn render_compose_rows(

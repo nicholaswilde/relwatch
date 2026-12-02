@@ -29,11 +29,12 @@ relwatch check --output json --outdated-only --fail-on-outdated
 
 ### `relwatch notify`
 
-Fetch unread (or `--all`) GitHub notifications filtered to `Release` reasons, match `repository.full_name` against configured targets, probe installed versions, and optionally mark matched threads as read (`--mark-read` marks only `up-to-date` or `ahead` threads; `--mark-read-all` marks all matched threads unconditionally):
+Fetch unread (or `--all`) GitHub notifications filtered to `Release` reasons, match `repository.full_name` against configured targets (or opt into `--discover-local` to match `$PATH` binaries and `uv tool list` with inferred `upgrade_cmd` and `bin_path` visibility), probe installed versions, and optionally mark matched threads as read (`--mark-read` marks only `up-to-date` or `ahead` threads; `--mark-read-all` marks all matched threads unconditionally):
 
 ```bash
 relwatch notify
 relwatch notify --all --group tools
+relwatch notify --discover-local
 relwatch notify --mark-read
 relwatch notify --mark-read-all
 ```
