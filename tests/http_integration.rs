@@ -1540,3 +1540,130 @@ async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
     assert!(table_str.contains("BIN_PATH"));
     assert!(table_str.contains(&brew_exe.display().to_string()));
 }
+
+#[tokio::test]
+async fn check_commit_upstream_shortens_sha_in_text_formats_and_keeps_full_in_json() {
+    let server = MockServer::start().await;
+    let full_upstream_sha = "1234567890abcdef1234567890abcdef12345678";
+    let full_installed_sha = "1234567890abcdef";
+    let other_installed_sha = "deadbeef12345678";
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/commitapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "default_branch": "main"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/commitapp/commits/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": full_upstream_sha,
+            "commit": { "committer": { "date": "2026-01-01T00:00:00Z" } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/installed-match"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(full_installed_sha))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/installed-old"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(other_installed_sha))
+        .mount(&server)
+        .await;
+
+    let mut t_match = http_target(
+        "commit-match",
+        "acme/commitapp",
+        format!("{}/installed-match", server.uri()),
+        UpstreamKind::Commit,
+    );
+    t_match.probe_spec.regex = Some(r"([0-9a-f]+)".to_string());
+
+    let mut t_old = http_target(
+        "commit-old",
+        "acme/commitapp",
+        format!("{}/installed-old", server.uri()),
+        UpstreamKind::Commit,
+    );
+    t_old.probe_spec.regex = Some(r"([0-9a-f]+)".to_string());
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    let targets = [t_match, t_old];
+    for fmt in [
+        OutputFormat::Table,
+        OutputFormat::Markdown,
+        OutputFormat::Plain,
+    ] {
+        let mut out = Vec::new();
+        execute_check(
+            &targets,
+            CheckOptions {
+                targets: &[],
+                group: None,
+                node: None,
+                concurrency: 4,
+                output: fmt,
+                outdated_only: false,
+                fail_on_outdated: false,
+                fail_on_error: false,
+                include_prereleases: false,
+            },
+            &ctx,
+            &gh,
+            &oci,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("1234567"), "format {fmt:?}: {text}");
+        assert!(text.contains("deadbee"), "format {fmt:?}: {text}");
+        assert!(!text.contains(full_upstream_sha), "format {fmt:?}: {text}");
+        assert!(!text.contains(full_installed_sha), "format {fmt:?}: {text}");
+        assert!(
+            !text.contains(other_installed_sha),
+            "format {fmt:?}: {text}"
+        );
+    }
+
+    let mut json_out = Vec::new();
+    execute_check(
+        &targets,
+        CheckOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut json_out,
+    )
+    .await
+    .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(rows[0]["name"], "commit-match");
+    assert_eq!(rows[0]["installed"], full_installed_sha);
+    assert_eq!(rows[0]["upstream"], full_upstream_sha);
+    assert_eq!(rows[0]["status"], "up-to-date");
+    assert_eq!(rows[1]["name"], "commit-old");
+    assert_eq!(rows[1]["installed"], other_installed_sha);
+    assert_eq!(rows[1]["upstream"], full_upstream_sha);
+    assert_eq!(rows[1]["status"], "outdated");
+}

@@ -7,6 +7,7 @@ use owo_colors::{OwoColorize, Stream};
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
+use crate::config::UpstreamKind;
 use crate::error::Result;
 use crate::version::VersionStatus;
 
@@ -95,6 +96,8 @@ pub struct CheckRow {
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vmid: Option<u32>,
+    #[serde(skip)]
+    pub upstream_kind: UpstreamKind,
     pub installed: String,
     pub upstream: String,
     pub status: RowStatus,
@@ -156,6 +159,16 @@ fn format_location(node: Option<&str>, vmid: Option<u32>) -> String {
     }
 }
 
+/// Shorten hexadecimal commit SHAs longer than 7 characters to their 7-character prefix.
+pub fn shorten_commit_sha(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() > 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &trimmed[..7]
+    } else {
+        value
+    }
+}
+
 pub fn render_check_rows(
     rows: &[CheckRow],
     format: OutputFormat,
@@ -169,12 +182,15 @@ pub fn render_check_rows(
             if show_location {
                 cols.push(format_location(r.node.as_deref(), r.vmid));
             }
-            cols.extend([
-                r.installed.clone(),
-                r.upstream.clone(),
-                r.status.to_string(),
-                r.notes.clone(),
-            ]);
+            let (installed, upstream) = if r.upstream_kind == UpstreamKind::Commit {
+                (
+                    shorten_commit_sha(&r.installed).to_string(),
+                    shorten_commit_sha(&r.upstream).to_string(),
+                )
+            } else {
+                (r.installed.clone(), r.upstream.clone())
+            };
+            cols.extend([installed, upstream, r.status.to_string(), r.notes.clone()]);
             (cols, Some(r.status))
         })
         .collect();
@@ -396,4 +412,61 @@ fn render_rows<T: Serialize>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_commit_sha_truncates_only_long_hex_shas() {
+        assert_eq!(
+            shorten_commit_sha("abcdef1234567890abcdef1234567890abcdef12"),
+            "abcdef1"
+        );
+        assert_eq!(shorten_commit_sha("1234567890"), "1234567");
+        assert_eq!(shorten_commit_sha("abc1234"), "abc1234");
+        assert_eq!(shorten_commit_sha("-"), "-");
+        assert_eq!(shorten_commit_sha("1.2.3"), "1.2.3");
+        assert_eq!(shorten_commit_sha("  deadbeef12  "), "deadbee");
+    }
+
+    #[test]
+    fn render_check_rows_shortens_commit_shas_except_json() {
+        let full_installed = "abcdef1234567890abcdef1234567890abcdef12";
+        let full_upstream = "1234567890abcdef1234567890abcdef12345678";
+        let rows = vec![CheckRow {
+            name: "localsend".to_string(),
+            group: "apps".to_string(),
+            node: None,
+            vmid: None,
+            upstream_kind: UpstreamKind::Commit,
+            installed: full_installed.to_string(),
+            upstream: full_upstream.to_string(),
+            status: RowStatus::Outdated,
+            notes: "git pull".to_string(),
+        }];
+
+        for fmt in [
+            OutputFormat::Table,
+            OutputFormat::Markdown,
+            OutputFormat::Plain,
+        ] {
+            let mut out = Vec::new();
+            render_check_rows(&rows, fmt, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("abcdef1"), "format {fmt:?}: {text}");
+            assert!(text.contains("1234567"), "format {fmt:?}: {text}");
+            assert!(!text.contains(full_installed), "format {fmt:?}: {text}");
+            assert!(!text.contains(full_upstream), "format {fmt:?}: {text}");
+        }
+
+        let mut json_out = Vec::new();
+        render_check_rows(&rows, OutputFormat::Json, &mut json_out).unwrap();
+        let json_text = String::from_utf8(json_out).unwrap();
+        assert!(!json_text.contains("upstream_kind"));
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed[0]["installed"], full_installed);
+        assert_eq!(parsed[0]["upstream"], full_upstream);
+    }
 }

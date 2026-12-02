@@ -74,6 +74,7 @@ pub async fn execute_check(
                     group: target.group.clone().unwrap_or_default(),
                     node: target.probe_spec.node.clone(),
                     vmid: target.probe_spec.vmid,
+                    upstream_kind: target.upstream,
                     installed: "-".to_string(),
                     upstream: "-".to_string(),
                     status: RowStatus::Error,
@@ -209,6 +210,7 @@ fn build_check_row(
     let group = target.group.clone().unwrap_or_default();
     let node = target.probe_spec.node.clone();
     let vmid = target.probe_spec.vmid;
+    let upstream_kind = target.upstream;
     match (installed_res, upstream_res) {
         (Ok(installed), Ok(upstream)) => {
             let cmp = compare_versions(
@@ -228,6 +230,7 @@ fn build_check_row(
                 group,
                 node,
                 vmid,
+                upstream_kind,
                 installed,
                 upstream,
                 status,
@@ -239,6 +242,7 @@ fn build_check_row(
             group,
             node,
             vmid,
+            upstream_kind,
             installed: "-".to_string(),
             upstream,
             status: RowStatus::Error,
@@ -249,6 +253,7 @@ fn build_check_row(
             group,
             node,
             vmid,
+            upstream_kind,
             installed,
             upstream: "-".to_string(),
             status: RowStatus::Error,
@@ -259,6 +264,7 @@ fn build_check_row(
             group,
             node,
             vmid,
+            upstream_kind,
             installed: "-".to_string(),
             upstream: "-".to_string(),
             status: RowStatus::Error,
