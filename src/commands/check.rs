@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::join_all;
 use tokio::sync::Semaphore;
@@ -39,7 +40,7 @@ pub async fn execute_check(
     let selected: Vec<&TargetConfig> = all_targets
         .iter()
         .filter(|t| {
-            if !opts.targets.is_empty() && !opts.targets.iter().any(|name| name == &t.name) {
+            if !opts.targets.is_empty() && !opts.targets.iter().any(|sel| t.matches_selector(sel)) {
                 return false;
             }
             if let Some(g) = opts.group {
@@ -71,6 +72,8 @@ pub async fn execute_check(
                 return CheckRow {
                     name: target.name.clone(),
                     group: target.group.clone().unwrap_or_default(),
+                    node: target.probe_spec.node.clone(),
+                    vmid: target.probe_spec.vmid,
                     installed: "-".to_string(),
                     upstream: "-".to_string(),
                     status: RowStatus::Error,
@@ -78,7 +81,10 @@ pub async fn execute_check(
                 };
             }
 
-            let probe_fut = probe_target(target, probe_ctx);
+            let target_ctx = target
+                .timeout_secs
+                .map(|secs| probe_ctx.with_timeout(Duration::from_secs(secs)));
+            let probe_fut = probe_target(target, target_ctx.as_ref().unwrap_or(probe_ctx));
             let upstream_fut =
                 lookup_target_upstream(target, opts.include_prereleases, &cache, github, oci);
             let (probe_res, upstream_res) = tokio::join!(probe_fut, upstream_fut);
@@ -195,6 +201,8 @@ fn build_check_row(
     upstream_res: std::result::Result<String, String>,
 ) -> CheckRow {
     let group = target.group.clone().unwrap_or_default();
+    let node = target.probe_spec.node.clone();
+    let vmid = target.probe_spec.vmid;
     match (installed_res, upstream_res) {
         (Ok(installed), Ok(upstream)) => {
             let cmp = compare_versions(
@@ -212,6 +220,8 @@ fn build_check_row(
             CheckRow {
                 name: target.name.clone(),
                 group,
+                node,
+                vmid,
                 installed,
                 upstream,
                 status,
@@ -221,6 +231,8 @@ fn build_check_row(
         (Err(probe_err), Ok(upstream)) => CheckRow {
             name: target.name.clone(),
             group,
+            node,
+            vmid,
             installed: "-".to_string(),
             upstream,
             status: RowStatus::Error,
@@ -229,6 +241,8 @@ fn build_check_row(
         (Ok(installed), Err(up_err)) => CheckRow {
             name: target.name.clone(),
             group,
+            node,
+            vmid,
             installed,
             upstream: "-".to_string(),
             status: RowStatus::Error,
@@ -237,6 +251,8 @@ fn build_check_row(
         (Err(probe_err), Err(up_err)) => CheckRow {
             name: target.name.clone(),
             group,
+            node,
+            vmid,
             installed: "-".to_string(),
             upstream: "-".to_string(),
             status: RowStatus::Error,

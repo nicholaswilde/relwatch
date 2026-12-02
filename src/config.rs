@@ -85,6 +85,18 @@ pub struct DefaultsConfig {
     pub pve_exec: Option<PveExecMode>,
 }
 
+/// Group-level defaults block `[groups.<name>]` in `.relwatch.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupConfig {
+    pub probe: Option<ProbeKind>,
+    pub timeout_secs: Option<u64>,
+    pub upgrade_cmd: Option<String>,
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub node: Option<String>,
+    pub upstream: Option<UpstreamKind>,
+}
+
 /// Probe specification shared by primary targets and `fallback_probe`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSpec {
@@ -105,6 +117,8 @@ pub struct ProbeSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetConfig {
     pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub group: Option<String>,
     pub repo: Option<String>,
     pub image: Option<String>,
@@ -113,17 +127,90 @@ pub struct TargetConfig {
     pub tag_prefix: Option<String>,
     #[serde(flatten)]
     pub probe_spec: ProbeSpec,
+    pub timeout_secs: Option<u64>,
     pub upgrade_cmd: Option<String>,
     pub fallback_probe: Option<ProbeSpec>,
 }
 
-/// Raw deserialized TOML configuration file.
+impl TargetConfig {
+    /// Return `true` when `selector` matches this target's primary name or any configured alias.
+    pub fn matches_selector(&self, selector: &str) -> bool {
+        self.name == selector || self.aliases.iter().any(|a| a == selector)
+    }
+}
+
+/// Raw deserialized TOML configuration file (materialized with group defaults).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawConfig {
     #[serde(default)]
     pub defaults: DefaultsConfig,
     #[serde(default)]
+    pub groups: HashMap<String, GroupConfig>,
+    #[serde(default)]
     pub targets: Vec<TargetConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct FileProbeSpec {
+    probe: Option<ProbeKind>,
+    bin: Option<String>,
+    args: Option<Vec<String>>,
+    host: Option<String>,
+    user: Option<String>,
+    node: Option<String>,
+    vmid: Option<u32>,
+    cmd: Option<Vec<String>>,
+    url: Option<String>,
+    regex: Option<String>,
+    json_pointer: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FileTargetConfig {
+    name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    group: Option<String>,
+    repo: Option<String>,
+    image: Option<String>,
+    upstream: Option<UpstreamKind>,
+    tag_prefix: Option<String>,
+    #[serde(flatten)]
+    probe_spec: FileProbeSpec,
+    timeout_secs: Option<u64>,
+    upgrade_cmd: Option<String>,
+    fallback_probe: Option<ProbeSpec>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct FileRawConfig {
+    #[serde(default)]
+    defaults: DefaultsConfig,
+    #[serde(default)]
+    groups: HashMap<String, GroupConfig>,
+    #[serde(default)]
+    targets: Vec<FileTargetConfig>,
+}
+
+/// Interpolate `{name}`, `{node}`, `{vmid}`, and `{repo}` placeholders in an `upgrade_cmd` template.
+pub fn render_upgrade_cmd_template(template: &str, target: &TargetConfig) -> String {
+    let node = target.probe_spec.node.as_deref().unwrap_or("");
+    let vmid = target
+        .probe_spec
+        .vmid
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let repo = target
+        .repo
+        .as_deref()
+        .or(target.image.as_deref())
+        .unwrap_or("");
+
+    template
+        .replace("{name}", &target.name)
+        .replace("{node}", node)
+        .replace("{vmid}", &vmid)
+        .replace("{repo}", repo)
 }
 
 /// Resolved runtime configuration with layered precedence applied.
@@ -153,17 +240,27 @@ pub fn default_local_config_path() -> PathBuf {
     PathBuf::from(PROJECT_CONFIG_FILENAME)
 }
 
-/// Load and parse a single TOML configuration file.
-pub fn load_raw_config(path: &Path) -> Result<RawConfig> {
+fn load_file_raw_config(path: &Path) -> Result<FileRawConfig> {
     let contents = std::fs::read_to_string(path).map_err(|err| {
         RelwatchError::Config(format!("failed to read config '{}': {err}", path.display()))
     })?;
-    let raw: RawConfig = toml::from_str(&contents).map_err(|err| {
+    toml::from_str(&contents).map_err(|err| {
         RelwatchError::Config(format!(
             "failed to parse config '{}': {err}",
             path.display()
         ))
-    })?;
+    })
+}
+
+/// Load, materialize group defaults, and validate a single TOML configuration file.
+pub fn load_raw_config(path: &Path) -> Result<RawConfig> {
+    let file_raw = load_file_raw_config(path)?;
+    let targets = materialize_targets(file_raw.targets, &file_raw.groups, path)?;
+    let raw = RawConfig {
+        defaults: file_raw.defaults,
+        groups: file_raw.groups,
+        targets,
+    };
     validate_raw_config(&raw, path)?;
     Ok(raw)
 }
@@ -192,7 +289,9 @@ pub fn resolve_config_from_paths(
 ) -> Result<ResolvedConfig> {
     let mut loaded_paths = Vec::new();
     let mut defaults = DefaultsConfig::default();
-    let mut targets: Vec<TargetConfig> = Vec::new();
+    let mut groups: HashMap<String, GroupConfig> = HashMap::new();
+    let mut file_targets: Vec<FileTargetConfig> = Vec::new();
+    let mut validation_path = PathBuf::from(PROJECT_CONFIG_FILENAME);
 
     if let Some(explicit) = explicit_path {
         if !explicit.exists() {
@@ -203,23 +302,48 @@ pub fn resolve_config_from_paths(
         }
         let raw = load_raw_config(explicit)?;
         defaults = raw.defaults;
-        targets = raw.targets;
+        let targets = raw.targets;
         loaded_paths.push(explicit.to_path_buf());
-    } else {
-        if let Some(global) = global_path.filter(|p| p.exists()) {
-            let raw = load_raw_config(global)?;
-            merge_defaults(&mut defaults, raw.defaults);
-            merge_targets(&mut targets, raw.targets);
-            loaded_paths.push(global.to_path_buf());
-        }
-        if let Some(local) = local_path.filter(|p| p.exists()) {
-            let raw = load_raw_config(local)?;
-            merge_defaults(&mut defaults, raw.defaults);
-            merge_targets(&mut targets, raw.targets);
-            loaded_paths.push(local.to_path_buf());
-        }
+        return finalize_resolved(cli, defaults, targets, loaded_paths);
     }
 
+    if let Some(global) = global_path.filter(|p| p.exists()) {
+        let raw = load_file_raw_config(global)?;
+        // Validate standalone file structure early except group-inherited fields resolved after merge.
+        merge_defaults(&mut defaults, raw.defaults);
+        merge_groups(&mut groups, raw.groups);
+        merge_file_targets(&mut file_targets, raw.targets);
+        validation_path = global.to_path_buf();
+        loaded_paths.push(global.to_path_buf());
+    }
+    if let Some(local) = local_path.filter(|p| p.exists()) {
+        let raw = load_file_raw_config(local)?;
+        merge_defaults(&mut defaults, raw.defaults);
+        merge_groups(&mut groups, raw.groups);
+        merge_file_targets(&mut file_targets, raw.targets);
+        validation_path = local.to_path_buf();
+        loaded_paths.push(local.to_path_buf());
+    }
+
+    let targets = materialize_targets(file_targets, &groups, &validation_path)?;
+    let merged_raw = RawConfig {
+        defaults: defaults.clone(),
+        groups,
+        targets,
+    };
+    if !loaded_paths.is_empty() {
+        validate_raw_config(&merged_raw, &validation_path)?;
+    }
+
+    finalize_resolved(cli, merged_raw.defaults, merged_raw.targets, loaded_paths)
+}
+
+fn finalize_resolved(
+    cli: &Cli,
+    defaults: DefaultsConfig,
+    targets: Vec<TargetConfig>,
+    loaded_paths: Vec<PathBuf>,
+) -> Result<ResolvedConfig> {
     let output = cli.output.or(defaults.output).unwrap_or_default();
     let concurrency = cli
         .concurrency
@@ -267,7 +391,34 @@ fn merge_defaults(base: &mut DefaultsConfig, overlay: DefaultsConfig) {
     }
 }
 
-fn merge_targets(base: &mut Vec<TargetConfig>, overlay: Vec<TargetConfig>) {
+fn merge_groups(base: &mut HashMap<String, GroupConfig>, overlay: HashMap<String, GroupConfig>) {
+    for (name, grp) in overlay {
+        let entry = base.entry(name).or_default();
+        if grp.probe.is_some() {
+            entry.probe = grp.probe;
+        }
+        if grp.timeout_secs.is_some() {
+            entry.timeout_secs = grp.timeout_secs;
+        }
+        if grp.upgrade_cmd.is_some() {
+            entry.upgrade_cmd = grp.upgrade_cmd;
+        }
+        if grp.host.is_some() {
+            entry.host = grp.host;
+        }
+        if grp.user.is_some() {
+            entry.user = grp.user;
+        }
+        if grp.node.is_some() {
+            entry.node = grp.node;
+        }
+        if grp.upstream.is_some() {
+            entry.upstream = grp.upstream;
+        }
+    }
+}
+
+fn merge_file_targets(base: &mut Vec<FileTargetConfig>, overlay: Vec<FileTargetConfig>) {
     let mut index_by_name: HashMap<String, usize> = base
         .iter()
         .enumerate()
@@ -284,6 +435,77 @@ fn merge_targets(base: &mut Vec<TargetConfig>, overlay: Vec<TargetConfig>) {
     }
 }
 
+fn materialize_targets(
+    file_targets: Vec<FileTargetConfig>,
+    groups: &HashMap<String, GroupConfig>,
+    path: &Path,
+) -> Result<Vec<TargetConfig>> {
+    let mut out = Vec::with_capacity(file_targets.len());
+    for ft in file_targets {
+        let group_cfg = ft.group.as_deref().and_then(|g| groups.get(g));
+        let probe = ft
+            .probe_spec
+            .probe
+            .or_else(|| group_cfg.and_then(|g| g.probe))
+            .ok_or_else(|| {
+                RelwatchError::Config(format!(
+                    "'{}': target '{}' requires 'probe' (or group default)",
+                    path.display(),
+                    ft.name
+                ))
+            })?;
+        let upstream = ft
+            .upstream
+            .or_else(|| group_cfg.and_then(|g| g.upstream))
+            .unwrap_or_default();
+        let timeout_secs = ft
+            .timeout_secs
+            .or_else(|| group_cfg.and_then(|g| g.timeout_secs));
+        let raw_upgrade_cmd = ft
+            .upgrade_cmd
+            .or_else(|| group_cfg.and_then(|g| g.upgrade_cmd.clone()));
+
+        let mut target = TargetConfig {
+            name: ft.name,
+            aliases: ft.aliases,
+            group: ft.group,
+            repo: ft.repo,
+            image: ft.image,
+            upstream,
+            tag_prefix: ft.tag_prefix,
+            probe_spec: ProbeSpec {
+                probe,
+                bin: ft.probe_spec.bin,
+                args: ft.probe_spec.args,
+                host: ft
+                    .probe_spec
+                    .host
+                    .or_else(|| group_cfg.and_then(|g| g.host.clone())),
+                user: ft
+                    .probe_spec
+                    .user
+                    .or_else(|| group_cfg.and_then(|g| g.user.clone())),
+                node: ft
+                    .probe_spec
+                    .node
+                    .or_else(|| group_cfg.and_then(|g| g.node.clone())),
+                vmid: ft.probe_spec.vmid,
+                cmd: ft.probe_spec.cmd,
+                url: ft.probe_spec.url,
+                regex: ft.probe_spec.regex,
+                json_pointer: ft.probe_spec.json_pointer,
+            },
+            timeout_secs,
+            upgrade_cmd: None,
+            fallback_probe: ft.fallback_probe,
+        };
+        target.upgrade_cmd =
+            raw_upgrade_cmd.map(|tmpl| render_upgrade_cmd_template(&tmpl, &target));
+        out.push(target);
+    }
+    Ok(out)
+}
+
 /// Validate parsed configuration schema, regexes, and required per-probe fields.
 pub fn validate_raw_config(raw: &RawConfig, path: &Path) -> Result<()> {
     if raw.defaults.concurrency == Some(0) {
@@ -298,8 +520,16 @@ pub fn validate_raw_config(raw: &RawConfig, path: &Path) -> Result<()> {
             path.display()
         )));
     }
+    for (group_name, group) in &raw.groups {
+        if group.timeout_secs == Some(0) {
+            return Err(RelwatchError::Config(format!(
+                "'{}': groups.{group_name}.timeout_secs must be greater than 0",
+                path.display()
+            )));
+        }
+    }
 
-    let mut seen_names = HashSet::new();
+    let mut seen_identifiers = HashSet::new();
     for target in &raw.targets {
         if target.name.trim().is_empty() {
             return Err(RelwatchError::Config(format!(
@@ -307,12 +537,35 @@ pub fn validate_raw_config(raw: &RawConfig, path: &Path) -> Result<()> {
                 path.display()
             )));
         }
-        if !seen_names.insert(target.name.as_str()) {
+        if target.timeout_secs == Some(0) {
             return Err(RelwatchError::Config(format!(
-                "'{}': duplicate target name '{}'",
+                "'{}': target '{}' timeout_secs must be greater than 0",
                 path.display(),
                 target.name
             )));
+        }
+        if !seen_identifiers.insert(target.name.as_str()) {
+            return Err(RelwatchError::Config(format!(
+                "'{}': duplicate target name or alias '{}'",
+                path.display(),
+                target.name
+            )));
+        }
+        for alias in &target.aliases {
+            if alias.trim().is_empty() {
+                return Err(RelwatchError::Config(format!(
+                    "'{}': target '{}' alias cannot be empty",
+                    path.display(),
+                    target.name
+                )));
+            }
+            if !seen_identifiers.insert(alias.as_str()) {
+                return Err(RelwatchError::Config(format!(
+                    "'{}': duplicate target name or alias '{}'",
+                    path.display(),
+                    alias
+                )));
+            }
         }
 
         match target.upstream {
@@ -596,5 +849,106 @@ cmd = ["cat", "/etc/version"]
         )
         .unwrap();
         assert!(load_raw_config(&missing_vmid).is_err());
+    }
+
+    #[test]
+    fn group_defaults_templates_and_aliases() {
+        let dir = tempdir().unwrap();
+        let global_path = dir.path().join("global.toml");
+        let local_path = dir.path().join("local.toml");
+
+        std::fs::write(
+            &global_path,
+            r#"
+[groups.apps]
+probe = "pct"
+node = "pve01"
+timeout_secs = 25
+upgrade_cmd = "uv run scripts/lxc_update.py {name} --node {node} --vmid {vmid} --repo {repo}"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &local_path,
+            r#"
+[[targets]]
+name = "pocket-id"
+aliases = ["pocketid", "pid"]
+group = "apps"
+repo = "pocket-id/pocket-id"
+vmid = 120
+cmd = ["cat", "/opt/version"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["relwatch", "check"]).unwrap();
+        let resolved =
+            resolve_config_from_paths(&cli, None, Some(&local_path), Some(&global_path)).unwrap();
+        assert_eq!(resolved.targets.len(), 1);
+        let t = &resolved.targets[0];
+        assert_eq!(t.probe_spec.probe, ProbeKind::Pct);
+        assert_eq!(t.probe_spec.node.as_deref(), Some("pve01"));
+        assert_eq!(t.probe_spec.vmid, Some(120));
+        assert_eq!(t.timeout_secs, Some(25));
+        assert_eq!(
+            t.upgrade_cmd.as_deref(),
+            Some("uv run scripts/lxc_update.py pocket-id --node pve01 --vmid 120 --repo pocket-id/pocket-id")
+        );
+        assert!(t.matches_selector("pocket-id"));
+        assert!(t.matches_selector("pocketid"));
+        assert!(!t.matches_selector("other"));
+    }
+
+    #[test]
+    fn reject_invalid_aliases_and_group_timeout() {
+        let dir = tempdir().unwrap();
+        let dup_alias = dir.path().join("dup_alias.toml");
+        std::fs::write(
+            &dup_alias,
+            r#"
+[[targets]]
+name = "pocket-id"
+aliases = ["pocketid"]
+repo = "pocket-id/pocket-id"
+probe = "local"
+bin = "pocket-id"
+
+[[targets]]
+name = "pocketid"
+repo = "other/repo"
+probe = "local"
+bin = "other"
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&dup_alias).is_err());
+
+        let empty_alias = dir.path().join("empty_alias.toml");
+        std::fs::write(
+            &empty_alias,
+            r#"
+[[targets]]
+name = "app"
+aliases = ["  "]
+repo = "owner/repo"
+probe = "local"
+bin = "app"
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&empty_alias).is_err());
+
+        let zero_group_timeout = dir.path().join("zero_grp_timeout.toml");
+        std::fs::write(
+            &zero_group_timeout,
+            r#"
+[groups.apps]
+timeout_secs = 0
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&zero_group_timeout).is_err());
     }
 }

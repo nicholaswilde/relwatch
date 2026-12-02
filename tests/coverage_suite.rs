@@ -71,12 +71,14 @@ fn sample_probe_spec(probe: ProbeKind) -> ProbeSpec {
 fn sample_target(name: &str, probe: ProbeKind, upstream: UpstreamKind) -> TargetConfig {
     TargetConfig {
         name: name.to_string(),
+        aliases: vec![],
         group: Some("tools".to_string()),
         repo: Some("owner/repo".to_string()),
         image: None,
         upstream,
         tag_prefix: None,
         probe_spec: sample_probe_spec(probe),
+        timeout_secs: None,
         upgrade_cmd: Some(format!("upgrade {name}")),
         fallback_probe: None,
     }
@@ -219,6 +221,7 @@ fn config_validation_rejects_all_invalid_cases() {
             ..Default::default()
         },
         targets: vec![],
+        ..Default::default()
     })
     .is_err());
     assert!(check_invalid(RawConfig {
@@ -227,6 +230,7 @@ fn config_validation_rejects_all_invalid_cases() {
             ..Default::default()
         },
         targets: vec![],
+        ..Default::default()
     })
     .is_err());
 
@@ -234,6 +238,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![sample_target("   ", ProbeKind::Compose, UpstreamKind::Oci)],
+        ..Default::default()
     })
     .is_err());
 
@@ -243,6 +248,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![t1.clone(), t1],
+        ..Default::default()
     })
     .is_err());
 
@@ -253,6 +259,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![bad_repo],
+        ..Default::default()
     })
     .is_err());
 
@@ -263,6 +270,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![bad_oci],
+        ..Default::default()
     })
     .is_err());
 
@@ -274,6 +282,7 @@ fn config_validation_rejects_all_invalid_cases() {
             ProbeKind::Local,
             UpstreamKind::Release
         )],
+        ..Default::default()
     })
     .is_err());
 
@@ -282,6 +291,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![ssh_no_host],
+        ..Default::default()
     })
     .is_err());
 
@@ -290,6 +300,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![ssh_no_cmd],
+        ..Default::default()
     })
     .is_err());
 
@@ -297,6 +308,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![sample_target("pct1", ProbeKind::Pct, UpstreamKind::Release)],
+        ..Default::default()
     })
     .is_err());
 
@@ -305,6 +317,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![pct_no_vmid],
+        ..Default::default()
     })
     .is_err());
 
@@ -314,6 +327,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![pct_no_cmd],
+        ..Default::default()
     })
     .is_err());
 
@@ -323,6 +337,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![bad_http],
+        ..Default::default()
     })
     .is_err());
 
@@ -333,6 +348,7 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![bad_fb],
+        ..Default::default()
     })
     .is_err());
 }
@@ -432,6 +448,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "a".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "1.0".into(),
             upstream: "1.0".into(),
             status: RowStatus::UpToDate,
@@ -440,6 +458,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "b".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "1.0".into(),
             upstream: "2.0".into(),
             status: RowStatus::Outdated,
@@ -448,6 +468,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "c".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "latest".into(),
             upstream: "2.0".into(),
             status: RowStatus::Floating,
@@ -456,6 +478,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "d".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "3.0".into(),
             upstream: "2.0".into(),
             status: RowStatus::Ahead,
@@ -464,6 +488,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "e".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "x".into(),
             upstream: "y".into(),
             status: RowStatus::Unknown,
@@ -472,6 +498,8 @@ fn output_renderers_all_formats_and_statuses() {
         CheckRow {
             name: "f".into(),
             group: "g".into(),
+            node: None,
+            vmid: None,
             installed: "-".into(),
             upstream: "-".into(),
             status: RowStatus::Error,
@@ -481,6 +509,8 @@ fn output_renderers_all_formats_and_statuses() {
     let notify_rows = vec![NotifyRow {
         name: "a".into(),
         repo: "o/r".into(),
+        node: None,
+        vmid: None,
         installed: "1.0".into(),
         notified: "2.0".into(),
         status: RowStatus::Outdated,

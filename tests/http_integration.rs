@@ -25,6 +25,7 @@ fn no_proxy_client() -> reqwest::Client {
 fn http_target(name: &str, repo: &str, url: String, mode: UpstreamKind) -> TargetConfig {
     TargetConfig {
         name: name.to_string(),
+        aliases: vec![],
         group: Some("apps".to_string()),
         repo: Some(repo.to_string()),
         image: None,
@@ -43,6 +44,7 @@ fn http_target(name: &str, repo: &str, url: String, mode: UpstreamKind) -> Targe
             regex: Some(r"v?([0-9]+\.[0-9]+\.[0-9]+)".to_string()),
             json_pointer: None,
         },
+        timeout_secs: None,
         upgrade_cmd: Some(format!("upgrade {name}")),
         fallback_probe: None,
     }
@@ -1059,4 +1061,91 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
     .unwrap_err();
     assert!(matches!(compose_err, RelwatchError::TargetErrorsFound));
     assert_eq!(compose_err.exit_code(), 3);
+}
+
+#[tokio::test]
+async fn check_matches_target_alias_and_renders_node_vmid_location() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/pocket-id/pocket-id/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v0.42.0"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe/pocket"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("0.41.0"))
+        .mount(&server)
+        .await;
+
+    let mut t = http_target(
+        "pocket-id",
+        "pocket-id/pocket-id",
+        format!("{}/probe/pocket", server.uri()),
+        UpstreamKind::Release,
+    );
+    t.aliases = vec!["pocketid".into()];
+    t.probe_spec.node = Some("pve04".into());
+    t.probe_spec.vmid = Some(133);
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    let selector = vec!["pocketid".to_string()];
+    let mut json_out = Vec::new();
+    execute_check(
+        std::slice::from_ref(&t),
+        CheckOptions {
+            targets: &selector,
+            group: None,
+            node: None,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut json_out,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "pocket-id");
+    assert_eq!(rows[0]["node"], "pve04");
+    assert_eq!(rows[0]["vmid"], 133);
+
+    let mut table_out = Vec::new();
+    execute_check(
+        std::slice::from_ref(&t),
+        CheckOptions {
+            targets: &selector,
+            group: None,
+            node: None,
+            concurrency: 2,
+            output: OutputFormat::Table,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut table_out,
+    )
+    .await
+    .unwrap();
+    let table_str = String::from_utf8(table_out).unwrap();
+    assert!(table_str.contains("LOCATION"));
+    assert!(table_str.contains("pve04/133"));
 }

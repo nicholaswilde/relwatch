@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::join_all;
 use tokio::sync::Semaphore;
@@ -156,10 +157,15 @@ pub async fn execute_notify(
         let sem = Arc::clone(&semaphore);
         let target = &all_targets[entry.target_idx];
         async move {
+            let node = target.probe_spec.node.clone();
+            let vmid = target.probe_spec.vmid;
             let row = match entry.best_version {
                 Ok(version) => {
                     let _permit = sem.acquire().await;
-                    match probe_target(target, probe_ctx).await {
+                    let target_ctx = target
+                        .timeout_secs
+                        .map(|secs| probe_ctx.with_timeout(Duration::from_secs(secs)));
+                    match probe_target(target, target_ctx.as_ref().unwrap_or(probe_ctx)).await {
                         Ok(installed) => {
                             let cmp = compare_versions(
                                 &installed.version,
@@ -170,6 +176,8 @@ pub async fn execute_notify(
                             NotifyRow {
                                 name: target.name.clone(),
                                 repo: entry.repo_full_name,
+                                node,
+                                vmid,
                                 installed: installed.version,
                                 notified: version,
                                 status: RowStatus::from(cmp),
@@ -179,6 +187,8 @@ pub async fn execute_notify(
                         Err(err) => NotifyRow {
                             name: target.name.clone(),
                             repo: entry.repo_full_name,
+                            node,
+                            vmid,
                             installed: format!("error: {err}"),
                             notified: version,
                             status: RowStatus::Error,
@@ -189,6 +199,8 @@ pub async fn execute_notify(
                 Err(err) => NotifyRow {
                     name: target.name.clone(),
                     repo: entry.repo_full_name,
+                    node,
+                    vmid,
                     installed: "-".to_string(),
                     notified: format!("error: {err}"),
                     status: RowStatus::Error,

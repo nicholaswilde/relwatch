@@ -91,6 +91,10 @@ impl RowStatus {
 pub struct CheckRow {
     pub name: String,
     pub group: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmid: Option<u32>,
     pub installed: String,
     pub upstream: String,
     pub status: RowStatus,
@@ -102,6 +106,10 @@ pub struct CheckRow {
 pub struct NotifyRow {
     pub name: String,
     pub repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmid: Option<u32>,
     pub installed: String,
     pub notified: String,
     pub status: RowStatus,
@@ -137,35 +145,64 @@ pub struct DoctorRow {
     pub details: String,
 }
 
+fn format_location(node: Option<&str>, vmid: Option<u32>) -> String {
+    match (node, vmid) {
+        (Some(n), Some(id)) => format!("{n}/{id}"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(id)) => id.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
 pub fn render_check_rows(
     rows: &[CheckRow],
     format: OutputFormat,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let show_location = rows.iter().any(|r| r.node.is_some() || r.vmid.is_some());
     let table_rows: Vec<(Vec<String>, Option<RowStatus>)> = rows
         .iter()
         .map(|r| {
-            (
-                vec![
-                    r.name.clone(),
-                    r.group.clone(),
-                    r.installed.clone(),
-                    r.upstream.clone(),
-                    r.status.to_string(),
-                    r.notes.clone(),
-                ],
-                Some(r.status),
-            )
+            let mut cols = vec![r.name.clone(), r.group.clone()];
+            if show_location {
+                cols.push(format_location(r.node.as_deref(), r.vmid));
+            }
+            cols.extend([
+                r.installed.clone(),
+                r.upstream.clone(),
+                r.status.to_string(),
+                r.notes.clone(),
+            ]);
+            (cols, Some(r.status))
         })
         .collect();
-    render_rows(
-        &["NAME", "GROUP", "INSTALLED", "UPSTREAM", "STATUS", "NOTES"],
-        rows,
-        &table_rows,
-        4,
-        format,
-        out,
-    )
+    if show_location {
+        render_rows(
+            &[
+                "NAME",
+                "GROUP",
+                "LOCATION",
+                "INSTALLED",
+                "UPSTREAM",
+                "STATUS",
+                "NOTES",
+            ],
+            rows,
+            &table_rows,
+            5,
+            format,
+            out,
+        )
+    } else {
+        render_rows(
+            &["NAME", "GROUP", "INSTALLED", "UPSTREAM", "STATUS", "NOTES"],
+            rows,
+            &table_rows,
+            4,
+            format,
+            out,
+        )
+    }
 }
 
 pub fn render_notify_rows(
@@ -173,37 +210,57 @@ pub fn render_notify_rows(
     format: OutputFormat,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let show_location = rows.iter().any(|r| r.node.is_some() || r.vmid.is_some());
     let table_rows: Vec<(Vec<String>, Option<RowStatus>)> = rows
         .iter()
         .map(|r| {
-            (
-                vec![
-                    r.name.clone(),
-                    r.repo.clone(),
-                    r.installed.clone(),
-                    r.notified.clone(),
-                    r.status.to_string(),
-                    r.upgrade_cmd.clone(),
-                ],
-                Some(r.status),
-            )
+            let mut cols = vec![r.name.clone(), r.repo.clone()];
+            if show_location {
+                cols.push(format_location(r.node.as_deref(), r.vmid));
+            }
+            cols.extend([
+                r.installed.clone(),
+                r.notified.clone(),
+                r.status.to_string(),
+                r.upgrade_cmd.clone(),
+            ]);
+            (cols, Some(r.status))
         })
         .collect();
-    render_rows(
-        &[
-            "NAME",
-            "REPO",
-            "INSTALLED",
-            "NOTIFIED",
-            "STATUS",
-            "UPGRADE_CMD",
-        ],
-        rows,
-        &table_rows,
-        4,
-        format,
-        out,
-    )
+    if show_location {
+        render_rows(
+            &[
+                "NAME",
+                "REPO",
+                "LOCATION",
+                "INSTALLED",
+                "NOTIFIED",
+                "STATUS",
+                "UPGRADE_CMD",
+            ],
+            rows,
+            &table_rows,
+            5,
+            format,
+            out,
+        )
+    } else {
+        render_rows(
+            &[
+                "NAME",
+                "REPO",
+                "INSTALLED",
+                "NOTIFIED",
+                "STATUS",
+                "UPGRADE_CMD",
+            ],
+            rows,
+            &table_rows,
+            4,
+            format,
+            out,
+        )
+    }
 }
 
 pub fn render_compose_rows(

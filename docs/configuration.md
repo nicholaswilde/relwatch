@@ -69,4 +69,11 @@ regex = '([0-9.]+)'
 ## :jigsaw: Probe & Upstream Modes
 
 - **Probes:** `local` (`bin`, optional `args`, `regex`), `ssh` (`host`, optional `user`, `cmd`, `regex`), `pct` (`node`, `vmid`, `cmd`, `regex`), `http` (`url`, optional `regex` or `json_pointer`), `compose`.
-- **Upstreams:** `release` (default, GitHub latest release), `tag` (GitHub latest tag), `commit` (GitHub default-branch HEAD SHA), `oci` (OCI registry tag lookup via `image` or `repo`).
+- **Upstreams:** `release` (default, GitHub latest release with automatic tag fallback on HTTP 404), `tag` (highest valid SemVer/dotted GitHub tag), `commit` (GitHub default-branch HEAD SHA), `oci` (OCI registry tag lookup via `image` or `repo`).
+
+## :label: Group Defaults, Templates, & Aliases
+
+- **`[groups.<name>]`:** Define shared `probe`, `upstream`, `timeout_secs`, `host`, `user`, `node`, and `upgrade_cmd` defaults inherited by `[[targets]]` with matching `group`.
+- **`upgrade_cmd` placeholders:** `{name}`, `{node}`, `{vmid}`, and `{repo}` are interpolated automatically.
+- **`aliases`:** Add `aliases = ["pocketid"]` on `[[targets]]` to select targets by alias in `relwatch check <target>`.
+- **`node` / `vmid` output:** Targets with `node` or `vmid` include `node`/`vmid` in JSON output and a `LOCATION` column in `check` / `notify` tables.
