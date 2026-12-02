@@ -5,13 +5,13 @@
 ## Architecture Overview
 
 - `src/main.rs` -> `relwatch::run()` (`src/lib.rs`)
-- `src/cli.rs` — `clap` derive parser with global flags (`--config`, `--output`, `--token`, `--concurrency`, `--timeout`, `--outdated-only`, `--fail-on-outdated`) and subcommands (`check`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update` / `self-update`).
-- `src/config.rs` — Layered configuration precedence (`CLI > RELWATCH_* env > --config OR ./.relwatch.toml > ~/.config/relwatch/config.toml > defaults`).
-- `src/error.rs` — `RelwatchError` (`thiserror`) with `exit_code()`: `2` for `OutdatedFound`, `1` for runtime/config errors, `0` on success.
-- `src/version.rs` — `normalize_version`, `extract_version`, `extract_notification_version`, `compare_version_order`, and `compare_versions` (SemVer -> dotted-numeric tuple -> commit SHA prefix).
-- `src/output.rs` — `comfy-table`, `serde_json`, GFM markdown, and colorized plain TSV renderers.
-- `src/probe/` — `local` (`--version`, `-V`, `uv tool list`, `brew list --versions`), `ssh` / `pct` (`ssh -o BatchMode=yes` / `pvectl exec`), `http` (regex / JSON pointer), and `compose` (`ignore::WalkBuilder` + `serde_yaml_ng` + OCI reference parsing).
-- `src/upstream/` — `GitHubClient` (releases, tags, commits, release notifications, rate-limit detection, token precedence `RELWATCH_GITHUB_TOKEN > GITHUB_TOKEN > gh auth token`), `OciClient` (Distribution v2 `/v2/{repo}/tags/list` + Bearer `WWW-Authenticate` challenge), and `UpstreamCache` (per-run deduplication keyed by `(provider, identifier, mode)`).
+- `src/cli.rs` — `clap` derive parser with global flags (`--config`, `--output`, `--token`, `--concurrency`, `--timeout`, `--outdated-only`, `--fail-on-outdated`, `--fail-on-error`, `--include-prereleases`) and subcommands (`check`, `upgrade`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update` / `self-update`).
+- `src/config.rs` — Layered configuration precedence (`CLI > RELWATCH_* env > --config OR ./.relwatch.toml > ~/.config/relwatch/config.toml > defaults`), `[groups.<name>]` defaults, `{name}`/`{node}`/`{vmid}`/`{repo}` `upgrade_cmd` templates, target `aliases`, and `[compose]` ignore rules.
+- `src/error.rs` — `RelwatchError` (`thiserror`) with `exit_code()`: `3` for `TargetErrorsFound` (`--fail-on-error`), `2` for `OutdatedFound` (`--fail-on-outdated`), `1` for runtime/config errors, `0` on success.
+- `src/version.rs` — `normalize_version`, `extract_version`, `extract_notification_version`, `compare_version_order`, and `compare_versions` (SemVer -> `>=2`-segment dotted-numeric tuple -> commit SHA prefix; rejects `pr-`/`issue-`/`sha-`/`dev-`/`build-`).
+- `src/output.rs` — `comfy-table`, `serde_json`, GFM markdown, and colorized plain TSV renderers (`LOCATION` / `node`+`vmid`, `BIN_PATH`, 7-char commit SHAs in text formats and full SHAs in JSON).
+- `src/probe/` — `local` (`--version`, `-V`, per-run cached `uv tool list`, `brew list --versions`), `script` (local command stdout + optional `regex`, works as `fallback_probe`), `ssh` / `pct` (`ssh -o BatchMode=yes` / `pvectl exec`), `http` (regex / JSON pointer), and `compose` (`ignore::WalkBuilder` + `serde_yaml_ng`, compound floating tags, tag flavors, `[compose]` ignores).
+- `src/upstream/` — `GitHubClient` (releases with 404 tag fallback, SemVer-sorted tags, commits, paginated/pre-filtered release notifications, rate-limit detection, token precedence `RELWATCH_GITHUB_TOKEN > GITHUB_TOKEN > GH_TOKEN > gh auth token`), `OciClient` (Distribution v2 `/v2/{repo}/tags/list` with Link pagination, pre-release filtering, Bearer challenge, GHCR token auth, `~/.docker/config.json`), and `UpstreamCache` (per-run deduplication keyed by `(provider, identifier, mode)`).
 
 ## Layered Configuration Example
 
@@ -69,7 +69,8 @@ regex = '([0-9.]+)'
 ## CLI Commands
 
 - `relwatch check [TARGETS...] [--group <NAME>] [--node <NODE>]`
-- `relwatch notify [--all] [--group <NAME>] [--mark-read]`
+- `relwatch upgrade [TARGETS...] [--group <NAME>] [--node <NODE>] [--dry-run] [--yes]`
+- `relwatch notify [--all] [--group <NAME>] [--mark-read] [--mark-read-all] [--discover-local]`
 - `relwatch compose [PATHS...] [--ignore-floating]`
 - `relwatch list [--group <NAME>]`
 - `relwatch init [--force]`

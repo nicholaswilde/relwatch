@@ -19,13 +19,15 @@ _relwatch() {
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 ":: :_relwatch_commands" \
@@ -46,14 +48,40 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::targets -- Specific target names to check (checks all targets if omitted):_default' \
+&& ret=0
+;;
+(upgrade)
+_arguments "${_arguments_options[@]}" : \
+'-g+[Filter targets by group name]:GROUP:_default' \
+'--group=[Filter targets by group name]:GROUP:_default' \
+'--node=[Filter targets by Proxmox node name]:NODE:_default' \
+'-C+[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
+'--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
+'-o+[Output format]:OUTPUT:(table json markdown plain)' \
+'--output=[Output format]:OUTPUT:(table json markdown plain)' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
+'--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
+'--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--dry-run[Print upgrade commands that would run without executing them]' \
+'-y[Skip interactive confirmation prompts before executing upgrade commands]' \
+'--yes[Skip interactive confirmation prompts before executing upgrade commands]' \
+'--outdated-only[Show only targets that are outdated, floating, or errored]' \
+'--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::targets -- Specific target names or aliases to upgrade (checks all targets if omitted):_default' \
 && ret=0
 ;;
 (notify)
@@ -64,14 +92,18 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '-a[Include already-read notifications instead of only unread notifications]' \
 '--all[Include already-read notifications instead of only unread notifications]' \
-'--mark-read[Mark matched GitHub notifications as read]' \
+'--mark-read[Mark matched GitHub notifications as read only when target is up-to-date or ahead]' \
+'--mark-read-all[Mark all matched GitHub notifications as read unconditionally (including outdated or errored)]' \
+'--discover-local[Discover and compare locally installed tools on \$PATH or \`uv tool list\` matching release notifications]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -82,12 +114,14 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--ignore-floating[Do not flag floating tags as outdated/failing]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::paths -- Paths to scan recursively (defaults to current directory `.`):_files' \
@@ -101,11 +135,13 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -116,13 +152,15 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '-f[Overwrite an existing .relwatch.toml file]' \
 '--force[Overwrite an existing .relwatch.toml file]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -133,11 +171,13 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -148,11 +188,13 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':shell -- Target shell:(bash elvish fish powershell zsh)' \
@@ -164,11 +206,13 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -180,7 +224,7 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--check[Check if an update is available without installing it]' \
@@ -188,6 +232,8 @@ _arguments "${_arguments_options[@]}" : \
 '--yes[Skip confirmation prompt]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -199,7 +245,7 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
 '--output=[Output format]:OUTPUT:(table json markdown plain)' \
-'--token=[GitHub API token (fallback\: GITHUB_TOKEN env var, then \`gh auth token\`)]:TOKEN:_default' \
+'--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
 '--check[Check if an update is available without installing it]' \
@@ -207,6 +253,8 @@ _arguments "${_arguments_options[@]}" : \
 '--yes[Skip confirmation prompt]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
+'--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
+'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -224,6 +272,10 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:relwatch-help-command-$line[1]:"
         case $line[1] in
             (check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(upgrade)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -276,6 +328,7 @@ esac
 _relwatch_commands() {
     local commands; commands=(
 'check:Check installed vs upstream versions for configured targets' \
+'upgrade:Check targets and run configured upgrade_cmd for outdated targets' \
 'notify:Fetch GitHub release notifications and compare against installed targets' \
 'compose:Scan Docker Compose files for floating tags and check upstream OCI tags' \
 'list:List configured targets without executing probes or network calls' \
@@ -313,6 +366,7 @@ _relwatch__subcmd__doctor_commands() {
 _relwatch__subcmd__help_commands() {
     local commands; commands=(
 'check:Check installed vs upstream versions for configured targets' \
+'upgrade:Check targets and run configured upgrade_cmd for outdated targets' \
 'notify:Fetch GitHub release notifications and compare against installed targets' \
 'compose:Scan Docker Compose files for floating tags and check upstream OCI tags' \
 'list:List configured targets without executing probes or network calls' \
@@ -375,6 +429,11 @@ _relwatch__subcmd__help__subcmd__update_commands() {
     local commands; commands=()
     _describe -t commands 'relwatch help update commands' commands "$@"
 }
+(( $+functions[_relwatch__subcmd__help__subcmd__upgrade_commands] )) ||
+_relwatch__subcmd__help__subcmd__upgrade_commands() {
+    local commands; commands=()
+    _describe -t commands 'relwatch help upgrade commands' commands "$@"
+}
 (( $+functions[_relwatch__subcmd__init_commands] )) ||
 _relwatch__subcmd__init_commands() {
     local commands; commands=()
@@ -399,6 +458,11 @@ _relwatch__subcmd__notify_commands() {
 _relwatch__subcmd__update_commands() {
     local commands; commands=()
     _describe -t commands 'relwatch update commands' commands "$@"
+}
+(( $+functions[_relwatch__subcmd__upgrade_commands] )) ||
+_relwatch__subcmd__upgrade_commands() {
+    local commands; commands=()
+    _describe -t commands 'relwatch upgrade commands' commands "$@"
 }
 
 if [ "$funcstack[1]" = "_relwatch" ]; then

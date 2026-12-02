@@ -1,10 +1,10 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH relwatch 1  "relwatch 0.1.0" 
+.TH relwatch 1  "relwatch v0.1.2" 
 .SH NAME
 relwatch \- Declarative, concurrent CLI for tracking installed vs upstream release versions
 .SH SYNOPSIS
-\fBrelwatch\fR [\fB\-C\fR|\fB\-\-config\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-token\fR] [\fB\-\-concurrency\fR] [\fB\-\-timeout\fR] [\fB\-\-outdated\-only\fR] [\fB\-\-fail\-on\-outdated\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+\fBrelwatch\fR [\fB\-C\fR|\fB\-\-config\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-token\fR] [\fB\-\-concurrency\fR] [\fB\-\-timeout\fR] [\fB\-\-outdated\-only\fR] [\fB\-\-fail\-on\-outdated\fR] [\fB\-\-fail\-on\-error\fR] [\fB\-\-include\-prereleases\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
 .SH DESCRIPTION
 Declarative, concurrent CLI for tracking installed vs upstream release versions
 .SH OPTIONS
@@ -30,7 +30,7 @@ plain
 .RE
 .TP
 \fB\-\-token\fR \fI<TOKEN>\fR
-GitHub API token (fallback: GITHUB_TOKEN env var, then `gh auth token`)
+GitHub API token (fallback: GITHUB_TOKEN, GH_TOKEN env vars, then `gh auth token`)
 .TP
 \fB\-\-concurrency\fR \fI<CONCURRENCY>\fR
 Maximum number of concurrent probes and upstream lookups
@@ -44,8 +44,14 @@ Show only targets that are outdated, floating, or errored
 \fB\-\-fail\-on\-outdated\fR
 Exit with code 2 when outdated targets or floating compose tags are found
 .TP
+\fB\-\-fail\-on\-error\fR
+Exit with code 3 when any target probe or upstream lookup errors
+.TP
+\fB\-\-include\-prereleases\fR
+Include pre\-release OCI tags (e.g. \-alpha, \-beta, \-rc) when selecting latest upstream tag
+.TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version
@@ -53,6 +59,9 @@ Print version
 .TP
 relwatch\-check(1)
 Check installed vs upstream versions for configured targets
+.TP
+relwatch\-upgrade(1)
+Check targets and run configured upgrade_cmd for outdated targets
 .TP
 relwatch\-notify(1)
 Fetch GitHub release notifications and compare against installed targets
@@ -80,7 +89,13 @@ Self\-update relwatch from GitHub Releases
 .TP
 relwatch\-help(1)
 Print this message or the help of the given subcommand(s)
+.SH EXTRA
+Exit Codes:
+  0  Clean (all checks succeeded)
+  1  Configuration or fatal runtime error
+  2  Outdated targets or floating compose tags found (\-\-fail\-on\-outdated)
+  3  Target probe or upstream lookup errors found (\-\-fail\-on\-error)
 .SH VERSION
-v0.1.0
+vv0.1.2
 .SH AUTHORS
 Nicholas Wilde

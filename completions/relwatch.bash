@@ -49,6 +49,9 @@ _relwatch() {
             relwatch,update)
                 cmd="relwatch__subcmd__update"
                 ;;
+            relwatch,upgrade)
+                cmd="relwatch__subcmd__upgrade"
+                ;;
             relwatch__subcmd__help,check)
                 cmd="relwatch__subcmd__help__subcmd__check"
                 ;;
@@ -79,6 +82,9 @@ _relwatch() {
             relwatch__subcmd__help,update)
                 cmd="relwatch__subcmd__help__subcmd__update"
                 ;;
+            relwatch__subcmd__help,upgrade)
+                cmd="relwatch__subcmd__help__subcmd__upgrade"
+                ;;
             *)
                 ;;
         esac
@@ -86,7 +92,7 @@ _relwatch() {
 
     case "${cmd}" in
         relwatch)
-            opts="-C -o -h -V --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help --version check notify compose list init doctor completions man update self-update help"
+            opts="-C -o -h -V --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help --version check upgrade notify compose list init doctor completions man update self-update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -128,7 +134,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__check)
-            opts="-g -C -o -h --group --node --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-g -C -o -h --group --node --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -182,7 +188,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__completions)
-            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help bash elvish fish powershell zsh"
+            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help bash elvish fish powershell zsh"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -224,7 +230,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__compose)
-            opts="-C -o -h --ignore-floating --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-C -o -h --ignore-floating --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -266,7 +272,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__doctor)
-            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -308,7 +314,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__help)
-            opts="check notify compose list init doctor completions man update help"
+            opts="check upgrade notify compose list init doctor completions man update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -461,8 +467,22 @@ _relwatch() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        relwatch__subcmd__help__subcmd__upgrade)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         relwatch__subcmd__init)
-            opts="-f -C -o -h --force --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-f -C -o -h --force --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -504,7 +524,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__list)
-            opts="-g -C -o -h --group --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-g -C -o -h --group --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -554,7 +574,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__man)
-            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-C -o -h --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -596,7 +616,7 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__notify)
-            opts="-a -g -C -o -h --all --group --mark-read --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-a -g -C -o -h --all --group --mark-read --mark-read-all --discover-local --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -646,13 +666,67 @@ _relwatch() {
             return 0
             ;;
         relwatch__subcmd__update)
-            opts="-y -C -o -h --check --yes --version --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --help"
+            opts="-y -C -o -h --check --yes --version --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --version)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -C)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --output)
+                    COMPREPLY=($(compgen -W "table json markdown plain" -- "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -W "table json markdown plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --token)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --concurrency)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        relwatch__subcmd__upgrade)
+            opts="-g -y -C -o -h --group --node --dry-run --yes --config --output --token --concurrency --timeout --outdated-only --fail-on-outdated --fail-on-error --include-prereleases --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --group)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -g)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --node)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

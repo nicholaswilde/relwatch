@@ -16,11 +16,11 @@ src/
 ├── lib.rs             # Crate exports and CLI dispatch
 ├── cli.rs             # clap derive parser, global flags, subcommands
 ├── config.rs          # Layered config loader and .relwatch.toml schema
-├── error.rs           # Domain errors (thiserror) and exit code mapping (0/1/2)
+├── error.rs           # Domain errors (thiserror) and exit code mapping (0/1/2/3)
 ├── version.rs         # Version normalization, SemVer/numeric/SHA comparison, regex extraction
 ├── output.rs          # table / json / markdown / plain formatters
-├── commands/          # Subcommand handlers (check, notify, compose, list, init, doctor, completions, update)
-├── probe/             # Installed version probes (local, ssh/pct, http, compose)
+├── commands/          # Subcommand handlers (check, upgrade, notify, compose, list, init, doctor, completions, update)
+├── probe/             # Installed version probes (local, script, ssh/pct, http, compose)
 └── upstream/          # Upstream lookup providers + per-run deduplicated cache (github, oci)
 ```
 

@@ -6,7 +6,7 @@
 [![task](https://img.shields.io/badge/Task-Enabled-brightgreen?style=for-the-badge&logo=task&logoColor=white)](https://taskfile.dev/#/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge)](https://github.com/nicholaswilde/relwatch/blob/main/LICENSE)
 
-Declarative, concurrent release and version checker written in Rust. `relwatch` compares installed versions of local developer tools, SSH/Proxmox LXC apps, HTTP endpoints, and Docker Compose images against upstream GitHub releases, tags, commits, notifications, and OCI registries.
+Declarative, concurrent release and version checker written in Rust. `relwatch` compares installed versions of local developer tools, custom scripts, SSH/Proxmox LXC apps, HTTP endpoints, and Docker Compose images against upstream GitHub releases, tags, commits, notifications, and OCI registries.
 
 !!! warning
     This project is currently in a `v0.X.X` development stage. Features and configurations are subject to change, and breaking changes may be introduced at any time.
@@ -49,6 +49,9 @@ relwatch init
 
 # Check installed vs upstream versions concurrently
 relwatch check
+
+# Preview configured upgrade_cmd for outdated targets
+relwatch upgrade --dry-run
 
 # List configured targets without running probes or network requests
 relwatch list

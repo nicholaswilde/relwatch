@@ -2,7 +2,7 @@
 
 > Declarative, concurrent Rust CLI for tracking installed versions against upstream GitHub releases, tags, commits, notifications, and OCI registries.
 
-`relwatch` probes local tools (`--version`, `-V`, `uv tool`, `brew`), remote SSH hosts, Proxmox LXC containers (`ssh <node> pct exec` / `pvectl`), HTTP/JSON endpoints, and Docker Compose files, comparing them concurrently against upstream versions with deduplicated lookups and CI-friendly exit codes (`0`, `1`, `2`).
+`relwatch` probes local tools (`--version`, `-V`, `uv tool list`, `brew`), custom `script` commands, remote SSH hosts, Proxmox LXC containers (`ssh <node> pct exec` / `pvectl`), HTTP/JSON endpoints, and Docker Compose files, comparing them concurrently against upstream versions and running configured `upgrade_cmd` workflows with CI-friendly exit codes (`0`, `1`, `2`, `3`).
 
 ## Documentation
 
@@ -10,8 +10,8 @@
 - [docs/index.md](docs/index.md): Documentation site homepage.
 - [docs/about.md](docs/about.md): Feature summary and probe/upstream overview.
 - [docs/installation.md](docs/installation.md): Installation, shell completions, man page, and self-update.
-- [docs/usage.md](docs/usage.md): Global flags, subcommands (`check`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update`), and exit codes.
-- [docs/configuration.md](docs/configuration.md): Layered config precedence, `.relwatch.toml` schema, and probe/upstream options.
+- [docs/usage.md](docs/usage.md): Global flags, subcommands (`check`, `upgrade`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update`), and exit codes (`0`, `1`, `2`, `3`).
+- [docs/configuration.md](docs/configuration.md): Layered config precedence, `.relwatch.toml` schema, group defaults, templates, aliases, and probe/upstream options.
 - [docs/security.md](docs/security.md): Token precedence, TLS/SSH safety, and vulnerability reporting.
 - [AGENTS.md](AGENTS.md): Architecture, tooling conventions, and quality gates.
 - [Man Page](assets/relwatch.1): UNIX roff manual page for `relwatch`.
@@ -23,11 +23,11 @@
 - [src/lib.rs](src/lib.rs): Library exports, runtime bootstrap, and subcommand dispatch.
 - [src/cli.rs](src/cli.rs): `clap` derive CLI parser, global flags, and subcommands.
 - [src/config.rs](src/config.rs): Layered config loader (`CLI > env > .relwatch.toml > ~/.config/relwatch/config.toml > defaults`) and schema validation.
-- [src/error.rs](src/error.rs): Domain error enum (`thiserror`) and exit code mapping (`0`, `1`, `2`).
+- [src/error.rs](src/error.rs): Domain error enum (`thiserror`) and exit code mapping (`0`, `1`, `2`, `3`).
 - [src/version.rs](src/version.rs): Version normalization, SemVer/dotted-numeric/SHA comparison, and regex extraction.
 - [src/output.rs](src/output.rs): Unified `table`, `json`, `markdown`, and `plain` renderers.
-- [src/commands/](src/commands/): Subcommand handlers (`check`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `update`).
-- [src/probe/](src/probe/): Installed-version probes (`local`, `ssh`, `pct`, `http`, `compose`).
+- [src/commands/](src/commands/): Subcommand handlers (`check`, `upgrade`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `update`).
+- [src/probe/](src/probe/): Installed-version probes (`local`, `script`, `ssh`, `pct`, `http`, `compose`).
 - [src/upstream/](src/upstream/): Upstream lookups (`github`, `oci`) and per-run deduplicated `UpstreamCache`.
 
 ## Build & Automation

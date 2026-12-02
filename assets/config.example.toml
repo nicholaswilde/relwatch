@@ -90,3 +90,23 @@ regex = '([0-9.]+)'
 # image = "nginx:1.27.3"
 # probe = "http"
 # url = "http://127.0.0.1:8080/version"
+
+# Group defaults, templated upgrade_cmd, aliases, and custom script probe
+# [groups.scrapers]
+# probe = "script"
+# node = "pve04"
+# upgrade_cmd = "ssh {node} pct exec {vmid} -- apt-get update && apt-get upgrade -y {name}"
+#
+# [[targets]]
+# name = "pocket-id"
+# aliases = ["pocketid"]
+# group = "scrapers"
+# repo = "pocket-id/pocket-id"
+# vmid = 115
+# cmd = ["sh", "-c", "curl -fsSL http://127.0.0.1:1411/api/version"]
+# regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+
+# Compose scan ignore rules
+# [compose]
+# ignore_images = ["fluent-bit-16k:*", "local-app"]
+# ignore_paths = ["stacks/experimental"]

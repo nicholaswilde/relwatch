@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `-C, --config <PATH>` | `RELWATCH_CONFIG` | auto | Explicit config file path |
 | `-o, --output <FORMAT>` | `RELWATCH_OUTPUT` | `table` | `table`, `json`, `markdown`, or `plain` |
-| `--token <TOKEN>` | `RELWATCH_GITHUB_TOKEN` | auto | GitHub API token (fallback: `GITHUB_TOKEN`, `gh auth token`) |
+| `--token <TOKEN>` | `RELWATCH_GITHUB_TOKEN` | auto | GitHub API token (fallback: `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`) |
 | `--concurrency <N>` | `RELWATCH_CONCURRENCY` | `8` | Max concurrent probes and upstream lookups |
 | `--timeout <SECS>` | `RELWATCH_TIMEOUT` | `15` | Per-probe and HTTP timeout in seconds |
 | `--outdated-only` | - | `false` | Show only outdated, floating, or errored items |
@@ -18,7 +18,7 @@
 
 ### `relwatch check`
 
-Check installed vs upstream versions for all or selected targets:
+Check installed vs upstream versions for all or selected targets (matches target names and configured `aliases`, shows a `LOCATION` column when `node`/`vmid` are set, and displays 7-character commit SHAs in text formats while preserving full SHAs in JSON):
 
 ```bash
 relwatch check
@@ -29,7 +29,7 @@ relwatch check --output json --outdated-only --fail-on-outdated
 
 ### `relwatch upgrade`
 
-Check targets and execute each `outdated` target's configured `upgrade_cmd` (prompts interactively for each command unless `-y`/`--yes` is passed; targets without `upgrade_cmd` are skipped with a note):
+Check targets (supporting target names, `aliases`, `--group`, and `--node`) and execute each `outdated` target's configured `upgrade_cmd`. Prompts interactively (`[y/N]`) by default and errors in non-interactive shells unless `-y`/`--yes` or `--dry-run` is passed; targets without `upgrade_cmd` are skipped with a clear note:
 
 ```bash
 relwatch upgrade
@@ -51,7 +51,7 @@ relwatch notify --mark-read-all
 
 ### `relwatch compose`
 
-Recursively scan `compose.yaml` / `docker-compose.yml` files (respecting `.gitignore`), detect floating tags (`latest`, unpinned), and check upstream OCI tags:
+Recursively scan `compose.yaml` / `docker-compose.yml` files (respecting `.gitignore` and `[compose]` ignore rules), detect floating tags (`latest`, unpinned, and compound forms like `latest-*`, `*-latest`, `stable-*`, `edge-*`), and check upstream OCI tags matching tag flavors (`-alpine`, `-s6`, `-pg16`) using GHCR or `~/.docker/config.json` credentials when present:
 
 ```bash
 relwatch compose .
@@ -86,6 +86,14 @@ Inspect GitHub token resolution, configuration files, and external binaries (`ss
 ```bash
 relwatch doctor
 ```
+
+### `relwatch update` (`self-update`)
+
+Check for or install a new `relwatch` release from GitHub Releases (see [Installation](./installation.md#github-releases-self-update) for flags and examples).
+
+### `relwatch completions` & `relwatch man`
+
+Print shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`) or the UNIX roff man page to stdout (see [Installation](./installation.md#shell-completions)).
 
 ## :vertical_traffic_light: Exit Codes
 

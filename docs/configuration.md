@@ -68,8 +68,8 @@ regex = '([0-9.]+)'
 
 ## :jigsaw: Probe & Upstream Modes
 
-- **Probes:** `local` (`bin`, optional `args`, `regex`), `script` (`cmd`, optional `regex` applied to stdout), `ssh` (`host`, optional `user`, `cmd`, `regex`), `pct` (`node`, `vmid`, `cmd`, `regex`), `http` (`url`, optional `regex` or `json_pointer`), `compose`.
-- **Upstreams:** `release` (default, GitHub latest release with automatic tag fallback on HTTP 404), `tag` (highest valid SemVer/dotted GitHub tag), `commit` (GitHub default-branch HEAD SHA), `oci` (OCI registry tag lookup via `image` or `repo`).
+- **Probes:** `local` (`bin`, optional `args`, `regex`), `script` (`cmd`, optional `regex` applied to stdout; works as primary or `fallback_probe`), `ssh` (`host`, optional `user`, `cmd`, `regex`), `pct` (`node`, `vmid`, `cmd`, `regex`), `http` (`url`, optional `regex` or `json_pointer`), `compose`.
+- **Upstreams:** `release` (default, GitHub latest release with automatic tag fallback on HTTP 404), `tag` (highest valid SemVer/dotted GitHub tag), `commit` (GitHub default-branch HEAD SHA), `oci` (OCI registry tag lookup via `image` or `repo`; uses `RELWATCH_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` for `ghcr.io` and `~/.docker/config.json` for private registries).
 
 Example `script` probe for multi-step extraction:
 
@@ -87,7 +87,7 @@ regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
 
 - **`[groups.<name>]`:** Define shared `probe`, `upstream`, `timeout_secs`, `host`, `user`, `node`, and `upgrade_cmd` defaults inherited by `[[targets]]` with matching `group`.
 - **`upgrade_cmd` placeholders:** `{name}`, `{node}`, `{vmid}`, and `{repo}` are interpolated automatically.
-- **`aliases`:** Add `aliases = ["pocketid"]` on `[[targets]]` to select targets by alias in `relwatch check <target>`.
+- **`aliases`:** Add `aliases = ["pocketid"]` on `[[targets]]` to select targets by alias in `relwatch check <target>` and `relwatch upgrade <target>`.
 - **`node` / `vmid` output:** Targets with `node` or `vmid` include `node`/`vmid` in JSON output and a `LOCATION` column in `check` / `notify` tables.
 
 ## :package: Compose Ignores (`[compose]`)
