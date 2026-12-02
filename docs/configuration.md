@@ -77,3 +77,13 @@ regex = '([0-9.]+)'
 - **`upgrade_cmd` placeholders:** `{name}`, `{node}`, `{vmid}`, and `{repo}` are interpolated automatically.
 - **`aliases`:** Add `aliases = ["pocketid"]` on `[[targets]]` to select targets by alias in `relwatch check <target>`.
 - **`node` / `vmid` output:** Targets with `node` or `vmid` include `node`/`vmid` in JSON output and a `LOCATION` column in `check` / `notify` tables.
+
+## :package: Compose Ignores (`[compose]`)
+
+Exclude locally built images or stack directories from `relwatch compose`:
+
+```toml
+[compose]
+ignore_images = ["fluent-bit-16k:*", "local-app"]
+ignore_paths = ["stacks/experimental"]
+```

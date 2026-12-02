@@ -4,9 +4,14 @@ use ignore::WalkBuilder;
 use serde_yaml_ng::Value;
 
 use crate::error::{RelwatchError, Result};
+use crate::version::is_prerelease_tag;
 
 const FLOATING_TAGS: &[&str] = &[
     "latest", "edge", "nightly", "dev", "main", "master", "beta", "stable", "canary",
+];
+const FLOATING_PREFIXES: &[&str] = &[
+    "latest-", "latest_", "stable-", "stable_", "edge-", "edge_", "nightly-", "nightly_",
+    "canary-", "canary_",
 ];
 
 /// Parsed image entry discovered in a Docker Compose file.
@@ -81,12 +86,7 @@ pub fn parse_image_ref(raw: &str) -> Option<ParsedImageRef> {
     let is_floating = if digest.is_some() {
         false
     } else {
-        match tag.as_deref() {
-            None => true,
-            Some(t) => FLOATING_TAGS
-                .iter()
-                .any(|floating| t.eq_ignore_ascii_case(floating)),
-        }
+        tag.as_deref().is_none_or(is_floating_tag)
     };
 
     Some(ParsedImageRef {
@@ -96,6 +96,226 @@ pub fn parse_image_ref(raw: &str) -> Option<ParsedImageRef> {
         digest,
         is_floating,
     })
+}
+
+fn has_dotted_version_core(input: &str) -> bool {
+    let trimmed = input
+        .strip_prefix('v')
+        .or_else(|| input.strip_prefix('V'))
+        .unwrap_or(input);
+    let mut parts = trimmed.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    !first.is_empty()
+        && first.chars().all(|c| c.is_ascii_digit())
+        && !second.is_empty()
+        && second.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Return `true` when `tag` represents a mutable/floating image tag (exact or compound like `latest-pg16`, `pg16-latest`, `stable-alpine`).
+pub fn is_floating_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if FLOATING_TAGS.iter().any(|floating| lower == *floating) {
+        return true;
+    }
+    if FLOATING_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if lower.ends_with("-latest") || lower.ends_with("_latest") {
+        return true;
+    }
+    for suffix in ["-stable", "_stable", "-edge", "_edge"] {
+        if let Some(prefix) = lower.strip_suffix(suffix) {
+            if !prefix.is_empty() && !has_dotted_version_core(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_revision_counter(s: &str) -> bool {
+    for prefix in ["ls", "rev", "r", "b"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clean_flavor(raw: &str) -> Option<String> {
+    let candidate = raw.trim().trim_matches(|c| c == '-' || c == '_');
+    if candidate.is_empty()
+        || is_prerelease_tag(candidate)
+        || is_hex_sha(candidate)
+        || candidate.bytes().all(|b| b.is_ascii_digit())
+        || is_revision_counter(candidate)
+    {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// Extract a stable track/flavor suffix from an OCI tag (e.g. `2.17.2-pg16` -> `Some("pg16")`, `1.27.3-alpine` -> `Some("alpine")`).
+pub fn extract_tag_flavor(tag: &str) -> Option<String> {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    for prefix in FLOATING_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return clean_flavor(rest);
+        }
+    }
+    for suffix in ["-latest", "_latest", "-stable", "_stable", "-edge", "_edge"] {
+        if let Some(prefix) = lower.strip_suffix(suffix) {
+            if !has_dotted_version_core(prefix) {
+                return clean_flavor(prefix);
+            }
+        }
+    }
+
+    let without_v = lower.strip_prefix('v').unwrap_or(&lower);
+    let (core, suffix) = without_v.split_once('-')?;
+    if !has_dotted_version_core(core)
+        || !core
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    clean_flavor(suffix)
+}
+
+/// Case-sensitive wildcard match supporting `*` and `?`.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Return `true` when `img` matches any configured `[compose]` `ignore_images` or `ignore_paths` rule.
+pub fn should_ignore_compose_image(
+    img: &ComposeImage,
+    ignore_images: &[String],
+    ignore_paths: &[String],
+) -> bool {
+    let raw_lower = img.raw_image.trim().to_ascii_lowercase();
+    let without_digest = raw_lower
+        .split_once('@')
+        .map_or(raw_lower.as_str(), |(l, _)| l);
+    let last_slash = without_digest.rfind('/');
+    let raw_name_only = match without_digest.rfind(':') {
+        Some(c) if last_slash.is_none_or(|s| c > s) => &without_digest[..c],
+        _ => without_digest,
+    };
+    let full_repo = format!("{}/{}", img.registry, img.repository).to_ascii_lowercase();
+    let short_repo = img.repository.to_ascii_lowercase();
+
+    for pat in ignore_images {
+        let p = pat.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        let candidates = [
+            raw_lower.as_str(),
+            raw_name_only,
+            full_repo.as_str(),
+            short_repo.as_str(),
+        ];
+        if p.contains('*') || p.contains('?') {
+            if candidates.iter().any(|c| glob_match(&p, c)) {
+                return true;
+            }
+        } else if candidates.contains(&p.as_str()) {
+            return true;
+        }
+    }
+
+    let file_norm = img
+        .file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase();
+    let file_name = img
+        .file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    for pat in ignore_paths {
+        let p = pat
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p.contains('*') || p.contains('?') {
+            let mut matched = glob_match(&p, &file_norm) || glob_match(&p, &file_name);
+            if !matched {
+                for (idx, _) in file_norm.match_indices('/') {
+                    if glob_match(&p, &file_norm[idx + 1..]) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+        } else if file_norm == p
+            || file_norm.starts_with(&format!("{p}/"))
+            || file_norm.ends_with(&format!("/{p}"))
+            || file_norm.contains(&format!("/{p}/"))
+            || file_name == p
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_compose_filename(path: &Path) -> bool {
@@ -226,5 +446,77 @@ mod tests {
         assert!(found
             .iter()
             .any(|img| img.service == "api" && img.is_floating));
+    }
+
+    #[test]
+    fn compound_floating_tags_and_flavors_behave_as_expected() {
+        assert!(is_floating_tag("latest"));
+        assert!(is_floating_tag("latest-pg16"));
+        assert!(is_floating_tag("pg16-latest"));
+        assert!(is_floating_tag("stable-alpine"));
+        assert!(is_floating_tag("edge-bookworm"));
+        assert!(!is_floating_tag("1.2.3-stable"));
+        assert!(!is_floating_tag("v2.29.0-beta-7"));
+        assert!(!is_floating_tag("2.17.2-pg16"));
+
+        let ts = parse_image_ref("timescale/timescaledb:latest-pg16").unwrap();
+        assert!(ts.is_floating);
+        let pinned = parse_image_ref("timescale/timescaledb:2.17.2-pg16").unwrap();
+        assert!(!pinned.is_floating);
+
+        assert_eq!(extract_tag_flavor("2.17.2-pg16").as_deref(), Some("pg16"));
+        assert_eq!(
+            extract_tag_flavor("2.18.0-pg18-oss").as_deref(),
+            Some("pg18-oss")
+        );
+        assert_eq!(
+            extract_tag_flavor("1.27.3-alpine").as_deref(),
+            Some("alpine")
+        );
+        assert_eq!(extract_tag_flavor("v1.0.0-s6").as_deref(), Some("s6"));
+        assert_eq!(extract_tag_flavor("latest-pg16").as_deref(), Some("pg16"));
+        assert_eq!(extract_tag_flavor("2024.10.22-7ca5933"), None);
+        assert_eq!(extract_tag_flavor("v2.29.0-rc.1"), None);
+        assert_eq!(extract_tag_flavor("v2.29.0-beta-7"), None);
+        assert_eq!(extract_tag_flavor("1.2.3-ls123"), None);
+    }
+
+    #[test]
+    fn ignore_rules_match_images_and_paths() {
+        let img = ComposeImage {
+            file: PathBuf::from("./stacks/logging/compose.yaml"),
+            service: "fluent-bit".into(),
+            raw_image: "fluent-bit-16k:latest".into(),
+            registry: "registry-1.docker.io".into(),
+            repository: "library/fluent-bit-16k".into(),
+            tag: Some("latest".into()),
+            digest: None,
+            is_floating: true,
+        };
+        assert!(should_ignore_compose_image(
+            &img,
+            &["fluent-bit-16k:*".into()],
+            &[]
+        ));
+        assert!(should_ignore_compose_image(
+            &img,
+            &["fluent-bit-16k".into()],
+            &[]
+        ));
+        assert!(should_ignore_compose_image(
+            &img,
+            &[],
+            &["stacks/logging".into()]
+        ));
+        assert!(should_ignore_compose_image(
+            &img,
+            &[],
+            &["logging/*".into()]
+        ));
+        assert!(!should_ignore_compose_image(
+            &img,
+            &["nginx:*".into()],
+            &["other/".into()]
+        ));
     }
 }

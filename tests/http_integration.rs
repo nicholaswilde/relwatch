@@ -615,6 +615,8 @@ async fn oci_link_pagination_page_cap_and_prerelease_filtering() {
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
+            ignore_images: &[],
+            ignore_paths: &[],
         },
         &oci,
         &mut out,
@@ -1053,6 +1055,8 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
             fail_on_outdated: false,
             fail_on_error: true,
             include_prereleases: false,
+            ignore_images: &[],
+            ignore_paths: &[],
         },
         &oci,
         &mut out,
@@ -1148,4 +1152,228 @@ async fn check_matches_target_alias_and_renders_node_vmid_location() {
     let table_str = String::from_utf8(table_out).unwrap();
     assert!(table_str.contains("LOCATION"));
     assert!(table_str.contains("pve04/133"));
+}
+
+#[tokio::test]
+async fn compose_auth_quay_fallback_compound_floating_flavors_and_ignores() {
+    let server = MockServer::start().await;
+
+    // 1. GHCR Bearer token endpoint receives Basic token:<ghp_test> = dG9rZW46Z2hwX3Rlc3Q=
+    Mock::given(method("GET"))
+        .and(path("/ghcr-token"))
+        .and(header("Authorization", "Basic dG9rZW46Z2hwX3Rlc3Q="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "ghcr-auth-jwt"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/logward-dev/app/tags/list"))
+        .and(header("Authorization", "Bearer ghcr-auth-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["v1.0.0", "v1.2.0"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/logward-dev/app/tags/list"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(
+                "Bearer realm=\"{}/ghcr-token\",service=\"ghcr.io\",scope=\"repository:logward-dev/app:pull\"",
+                server.uri()
+            ),
+        ))
+        .mount(&server)
+        .await;
+
+    // 2. GHCR public fallback when token endpoint rejects credentials (401 -> retry anonymously)
+    Mock::given(method("GET"))
+        .and(path("/ghcr-public-token"))
+        .and(header("Authorization", "Basic dG9rZW46Z2hwX3Rlc3Q="))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ghcr-public-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "anon-jwt"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/pub/tags/list"))
+        .and(header("Authorization", "Bearer anon-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["v2.0.0"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/pub/tags/list"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!("Bearer realm=\"{}/ghcr-public-token\"", server.uri()),
+        ))
+        .mount(&server)
+        .await;
+
+    // 3. Private registry loaded from Docker config.json
+    Mock::given(method("GET"))
+        .and(path("/priv-token"))
+        .and(header("Authorization", "Basic dXNlcjpwYXNz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "priv-jwt"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/team/svc/tags/list"))
+        .and(header("Authorization", "Bearer priv-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["1.0.0", "1.4.0"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/team/svc/tags/list"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!("Bearer realm=\"{}/priv-token\"", server.uri()),
+        ))
+        .mount(&server)
+        .await;
+
+    // 4. Quay v2 401 -> Quay v1 paginated API fallback
+    Mock::given(method("GET"))
+        .and(path("/v2/minio/mc/tags/list"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repository/minio/mc/tag/"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": [{ "name": "2024.10.1" }],
+            "has_additional": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repository/minio/mc/tag/"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": [{ "name": "2025.01.5" }, { "name": "latest" }],
+            "has_additional": false
+        })))
+        .mount(&server)
+        .await;
+
+    // 5. Flavor track matching & single registry fetch across two services sharing timescale/timescaledb
+    Mock::given(method("GET"))
+        .and(path("/v2/timescale/timescaledb/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": [
+                "latest-pg16",
+                "2.17.2-pg16",
+                "2.18.0-pg16",
+                "2.19.0-pg18-oss"
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let docker_cfg = dir.path().join("config.json");
+    std::fs::write(
+        &docker_cfg,
+        r#"{"auths":{"registry.local":{"auth":"dXNlcjpwYXNz"}}}"#,
+    )
+    .unwrap();
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_github_token(Some("ghp_test".into()))
+        .with_docker_config_path(&docker_cfg)
+        .with_registry_override("ghcr.io", server.uri())
+        .with_registry_override("registry.local", server.uri())
+        .with_registry_override("quay.io", server.uri())
+        .with_registry_override("registry-1.docker.io", server.uri());
+
+    assert_eq!(
+        oci.latest_tag("ghcr.io", "logward-dev/app")
+            .await
+            .unwrap()
+            .version,
+        "v1.2.0"
+    );
+    assert_eq!(
+        oci.latest_tag("ghcr.io", "acme/pub").await.unwrap().version,
+        "v2.0.0"
+    );
+    assert_eq!(
+        oci.latest_tag("registry.local", "team/svc")
+            .await
+            .unwrap()
+            .version,
+        "1.4.0"
+    );
+    assert_eq!(
+        oci.latest_tag("quay.io", "minio/mc").await.unwrap().version,
+        "2025.01.5"
+    );
+
+    let main_compose = dir.path().join("compose.yaml");
+    std::fs::write(
+        &main_compose,
+        r#"
+services:
+  db_pinned:
+    image: timescale/timescaledb:2.17.2-pg16
+  db_floating:
+    image: timescale/timescaledb:latest-pg16
+  local_ignored:
+    image: fluent-bit-16k:latest
+"#,
+    )
+    .unwrap();
+    let ignored_dir = dir.path().join("ignored_stack");
+    std::fs::create_dir(&ignored_dir).unwrap();
+    std::fs::write(
+        ignored_dir.join("compose.yaml"),
+        "services:\n  skip:\n    image: quay.io/minio/mc:2024.10.1\n",
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    execute_compose(
+        ComposeOptions {
+            paths: &[dir.path().to_path_buf()],
+            ignore_floating: false,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+            ignore_images: &["fluent-bit-16k:*".into()],
+            ignore_paths: &["ignored_stack".into()],
+        },
+        &oci,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+
+    let pinned = arr.iter().find(|r| r["service"] == "db_pinned").unwrap();
+    assert_eq!(pinned["upstream"], "2.18.0-pg16");
+    assert_eq!(pinned["status"], "outdated");
+
+    let floating = arr.iter().find(|r| r["service"] == "db_floating").unwrap();
+    assert_eq!(floating["upstream"], "2.18.0-pg16");
+    assert_eq!(floating["status"], "floating");
 }

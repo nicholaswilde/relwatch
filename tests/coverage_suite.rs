@@ -1294,6 +1294,8 @@ services:
             fail_on_outdated: true,
             fail_on_error: false,
             include_prereleases: false,
+            ignore_images: &[],
+            ignore_paths: &[],
         },
         &oci,
         &mut out,

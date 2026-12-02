@@ -1,17 +1,19 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::join_all;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use crate::cli::OutputFormat;
 use crate::config::UpstreamKind;
 use crate::error::{RelwatchError, Result};
 use crate::output::{render_compose_rows, ComposeRow, RowStatus};
-use crate::probe::compose::scan_compose_files;
-use crate::upstream::oci::OciClient;
-use crate::upstream::{UpstreamCache, UpstreamKey};
+use crate::probe::compose::{
+    extract_tag_flavor, scan_compose_files, should_ignore_compose_image, ComposeImage,
+};
+use crate::upstream::oci::{select_highest_version_tag_for_flavor, OciClient};
 use crate::version::{compare_versions, is_prerelease_tag};
 
 pub struct ComposeOptions<'a> {
@@ -23,6 +25,35 @@ pub struct ComposeOptions<'a> {
     pub fail_on_outdated: bool,
     pub fail_on_error: bool,
     pub include_prereleases: bool,
+    pub ignore_images: &'a [String],
+    pub ignore_paths: &'a [String],
+}
+
+type TagListCell = Arc<OnceCell<std::result::Result<Vec<String>, String>>>;
+
+#[derive(Default)]
+struct OciTagListCache {
+    entries: Mutex<HashMap<(String, String), TagListCell>>,
+}
+
+impl OciTagListCache {
+    async fn get_or_fetch(
+        &self,
+        oci: &OciClient,
+        registry: &str,
+        repository: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let cell = {
+            let mut guard = self.entries.lock().await;
+            guard
+                .entry((registry.to_string(), repository.to_string()))
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        cell.get_or_init(|| oci.fetch_tags(registry, repository))
+            .await
+            .clone()
+    }
 }
 
 /// Execute `relwatch compose` to detect floating tags and compare against OCI upstream tags.
@@ -37,9 +68,12 @@ pub async fn execute_compose(
         opts.paths.to_vec()
     };
 
-    let images = scan_compose_files(&scan_paths)?;
+    let images: Vec<ComposeImage> = scan_compose_files(&scan_paths)?
+        .into_iter()
+        .filter(|img| !should_ignore_compose_image(img, opts.ignore_images, opts.ignore_paths))
+        .collect();
     let semaphore = Arc::new(Semaphore::new(opts.concurrency.max(1)));
-    let cache = Arc::new(UpstreamCache::new());
+    let cache = Arc::new(OciTagListCache::default());
 
     let tasks = images.into_iter().map(|img| {
         let sem = Arc::clone(&semaphore);
@@ -48,20 +82,23 @@ pub async fn execute_compose(
             let _permit = sem.acquire().await;
             let allow_prereleases =
                 opts.include_prereleases || img.tag.as_deref().is_some_and(is_prerelease_tag);
-            let key = UpstreamKey {
-                provider: if allow_prereleases { "oci-pre" } else { "oci" }.to_string(),
-                identifier: format!("{}/{}", img.registry, img.repository),
-                mode: UpstreamKind::Oci,
-            };
+            let flavor = img.tag.as_deref().and_then(extract_tag_flavor);
             let upstream_res = cache
-                .get_or_fetch(key, || {
-                    oci.latest_tag_with_prereleases(
-                        &img.registry,
-                        &img.repository,
+                .get_or_fetch(oci, &img.registry, &img.repository)
+                .await
+                .and_then(|tags| {
+                    select_highest_version_tag_for_flavor(
+                        &tags,
                         allow_prereleases,
+                        flavor.as_deref(),
                     )
-                })
-                .await;
+                    .ok_or_else(|| {
+                        format!(
+                            "no version tags found for {}/{}",
+                            img.registry, img.repository
+                        )
+                    })
+                });
 
             let current_display = match (&img.tag, &img.digest) {
                 (Some(t), Some(d)) => format!("{t}@{}", short_digest(d)),
@@ -70,28 +107,24 @@ pub async fn execute_compose(
                 (None, None) => "<untagged>".to_string(),
             };
 
-            let (upstream_display, status) =
-                if img.is_floating && !opts.ignore_floating {
-                    let up = upstream_res
-                        .map(|u| u.version)
-                        .unwrap_or_else(|e| format!("error: {e}"));
-                    (up, RowStatus::Floating)
-                } else {
-                    match upstream_res {
-                        Ok(up) => {
-                            let st =
-                                match img.tag.as_deref() {
-                                    Some(t) if !img.is_floating => RowStatus::from(
-                                        compare_versions(t, &up.version, UpstreamKind::Oci, None),
-                                    ),
-                                    _ if img.digest.is_some() => RowStatus::UpToDate,
-                                    _ => RowStatus::Unknown,
-                                };
-                            (up.version, st)
-                        }
-                        Err(err) => (format!("error: {err}"), RowStatus::Error),
+            let (upstream_display, status) = if img.is_floating && !opts.ignore_floating {
+                let up = upstream_res.unwrap_or_else(|e| format!("error: {e}"));
+                (up, RowStatus::Floating)
+            } else {
+                match upstream_res {
+                    Ok(up) => {
+                        let st = match img.tag.as_deref() {
+                            Some(t) if !img.is_floating => {
+                                RowStatus::from(compare_versions(t, &up, UpstreamKind::Oci, None))
+                            }
+                            _ if img.digest.is_some() => RowStatus::UpToDate,
+                            _ => RowStatus::Unknown,
+                        };
+                        (up, st)
                     }
-                };
+                    Err(err) => (format!("error: {err}"), RowStatus::Error),
+                }
+            };
 
             ComposeRow {
                 file: img.file.display().to_string(),

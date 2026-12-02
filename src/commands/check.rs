@@ -9,7 +9,7 @@ use crate::cli::OutputFormat;
 use crate::config::{TargetConfig, UpstreamKind};
 use crate::error::{RelwatchError, Result};
 use crate::output::{render_check_rows, CheckRow, RowStatus};
-use crate::probe::compose::parse_image_ref;
+use crate::probe::compose::{extract_tag_flavor, parse_image_ref};
 use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::GitHubClient;
 use crate::upstream::oci::OciClient;
@@ -147,17 +147,23 @@ async fn lookup_target_upstream(
                 .ok_or_else(|| format!("invalid OCI image reference: '{raw_img}'"))?;
             let allow_prereleases =
                 include_prereleases || parsed.tag.as_deref().is_some_and(is_prerelease_tag);
+            let flavor = parsed.tag.as_deref().and_then(extract_tag_flavor);
             let key = UpstreamKey {
-                provider: if allow_prereleases { "oci-pre" } else { "oci" }.to_string(),
+                provider: format!(
+                    "{}:{}",
+                    if allow_prereleases { "oci-pre" } else { "oci" },
+                    flavor.as_deref().unwrap_or("")
+                ),
                 identifier: format!("{}/{}", parsed.registry, parsed.repository),
                 mode: UpstreamKind::Oci,
             };
             cache
                 .get_or_fetch(key, || {
-                    oci.latest_tag_with_prereleases(
+                    oci.latest_tag_for_flavor(
                         &parsed.registry,
                         &parsed.repository,
                         allow_prereleases,
+                        flavor.as_deref(),
                     )
                 })
                 .await

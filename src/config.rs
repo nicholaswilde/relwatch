@@ -97,6 +97,15 @@ pub struct GroupConfig {
     pub upstream: Option<UpstreamKind>,
 }
 
+/// Docker Compose scanning ignore configuration `[compose]` in `.relwatch.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeConfig {
+    #[serde(default)]
+    pub ignore_images: Vec<String>,
+    #[serde(default)]
+    pub ignore_paths: Vec<String>,
+}
+
 /// Probe specification shared by primary targets and `fallback_probe`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSpec {
@@ -147,6 +156,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub groups: HashMap<String, GroupConfig>,
     #[serde(default)]
+    pub compose: ComposeConfig,
+    #[serde(default)]
     pub targets: Vec<TargetConfig>,
 }
 
@@ -189,6 +200,8 @@ struct FileRawConfig {
     #[serde(default)]
     groups: HashMap<String, GroupConfig>,
     #[serde(default)]
+    compose: ComposeConfig,
+    #[serde(default)]
     targets: Vec<FileTargetConfig>,
 }
 
@@ -220,6 +233,7 @@ pub struct ResolvedConfig {
     pub concurrency: usize,
     pub timeout_secs: u64,
     pub pve_exec: PveExecMode,
+    pub compose: ComposeConfig,
     pub targets: Vec<TargetConfig>,
     pub loaded_paths: Vec<PathBuf>,
 }
@@ -259,6 +273,7 @@ pub fn load_raw_config(path: &Path) -> Result<RawConfig> {
     let raw = RawConfig {
         defaults: file_raw.defaults,
         groups: file_raw.groups,
+        compose: file_raw.compose,
         targets,
     };
     validate_raw_config(&raw, path)?;
@@ -290,6 +305,7 @@ pub fn resolve_config_from_paths(
     let mut loaded_paths = Vec::new();
     let mut defaults = DefaultsConfig::default();
     let mut groups: HashMap<String, GroupConfig> = HashMap::new();
+    let mut compose = ComposeConfig::default();
     let mut file_targets: Vec<FileTargetConfig> = Vec::new();
     let mut validation_path = PathBuf::from(PROJECT_CONFIG_FILENAME);
 
@@ -304,7 +320,7 @@ pub fn resolve_config_from_paths(
         defaults = raw.defaults;
         let targets = raw.targets;
         loaded_paths.push(explicit.to_path_buf());
-        return finalize_resolved(cli, defaults, targets, loaded_paths);
+        return finalize_resolved(cli, defaults, raw.compose, targets, loaded_paths);
     }
 
     if let Some(global) = global_path.filter(|p| p.exists()) {
@@ -312,6 +328,7 @@ pub fn resolve_config_from_paths(
         // Validate standalone file structure early except group-inherited fields resolved after merge.
         merge_defaults(&mut defaults, raw.defaults);
         merge_groups(&mut groups, raw.groups);
+        merge_compose(&mut compose, raw.compose);
         merge_file_targets(&mut file_targets, raw.targets);
         validation_path = global.to_path_buf();
         loaded_paths.push(global.to_path_buf());
@@ -320,6 +337,7 @@ pub fn resolve_config_from_paths(
         let raw = load_file_raw_config(local)?;
         merge_defaults(&mut defaults, raw.defaults);
         merge_groups(&mut groups, raw.groups);
+        merge_compose(&mut compose, raw.compose);
         merge_file_targets(&mut file_targets, raw.targets);
         validation_path = local.to_path_buf();
         loaded_paths.push(local.to_path_buf());
@@ -329,18 +347,26 @@ pub fn resolve_config_from_paths(
     let merged_raw = RawConfig {
         defaults: defaults.clone(),
         groups,
+        compose,
         targets,
     };
     if !loaded_paths.is_empty() {
         validate_raw_config(&merged_raw, &validation_path)?;
     }
 
-    finalize_resolved(cli, merged_raw.defaults, merged_raw.targets, loaded_paths)
+    finalize_resolved(
+        cli,
+        merged_raw.defaults,
+        merged_raw.compose,
+        merged_raw.targets,
+        loaded_paths,
+    )
 }
 
 fn finalize_resolved(
     cli: &Cli,
     defaults: DefaultsConfig,
+    compose: ComposeConfig,
     targets: Vec<TargetConfig>,
     loaded_paths: Vec<PathBuf>,
 ) -> Result<ResolvedConfig> {
@@ -371,9 +397,23 @@ fn finalize_resolved(
         concurrency,
         timeout_secs,
         pve_exec,
+        compose,
         targets,
         loaded_paths,
     })
+}
+
+fn merge_compose(base: &mut ComposeConfig, overlay: ComposeConfig) {
+    for img in overlay.ignore_images {
+        if !base.ignore_images.contains(&img) {
+            base.ignore_images.push(img);
+        }
+    }
+    for path in overlay.ignore_paths {
+        if !base.ignore_paths.contains(&path) {
+            base.ignore_paths.push(path);
+        }
+    }
 }
 
 fn merge_defaults(base: &mut DefaultsConfig, overlay: DefaultsConfig) {
@@ -524,6 +564,22 @@ pub fn validate_raw_config(raw: &RawConfig, path: &Path) -> Result<()> {
         if group.timeout_secs == Some(0) {
             return Err(RelwatchError::Config(format!(
                 "'{}': groups.{group_name}.timeout_secs must be greater than 0",
+                path.display()
+            )));
+        }
+    }
+    for img in &raw.compose.ignore_images {
+        if img.trim().is_empty() {
+            return Err(RelwatchError::Config(format!(
+                "'{}': compose.ignore_images entries cannot be empty",
+                path.display()
+            )));
+        }
+    }
+    for p in &raw.compose.ignore_paths {
+        if p.trim().is_empty() {
+            return Err(RelwatchError::Config(format!(
+                "'{}': compose.ignore_paths entries cannot be empty",
                 path.display()
             )));
         }
@@ -950,5 +1006,55 @@ timeout_secs = 0
         )
         .unwrap();
         assert!(load_raw_config(&zero_group_timeout).is_err());
+    }
+
+    #[test]
+    fn compose_ignore_rules_merge_and_validate() {
+        let dir = tempdir().unwrap();
+        let global_path = dir.path().join("global.toml");
+        let local_path = dir.path().join("local.toml");
+
+        std::fs::write(
+            &global_path,
+            r#"
+[compose]
+ignore_images = ["fluent-bit-16k:*"]
+ignore_paths = ["stacks/legacy"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &local_path,
+            r#"
+[compose]
+ignore_images = ["fluent-bit-16k:*", "local-dev/*"]
+ignore_paths = ["tmp/compose.yaml"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["relwatch", "compose"]).unwrap();
+        let resolved =
+            resolve_config_from_paths(&cli, None, Some(&local_path), Some(&global_path)).unwrap();
+        assert_eq!(
+            resolved.compose.ignore_images,
+            vec!["fluent-bit-16k:*", "local-dev/*"]
+        );
+        assert_eq!(
+            resolved.compose.ignore_paths,
+            vec!["stacks/legacy", "tmp/compose.yaml"]
+        );
+
+        let bad_ignore = dir.path().join("bad_ignore.toml");
+        std::fs::write(
+            &bad_ignore,
+            r#"
+[compose]
+ignore_images = ["   "]
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&bad_ignore).is_err());
     }
 }
