@@ -25,9 +25,21 @@ fn commit_sha_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b([0-9a-fA-F]{7,40})\b").unwrap())
 }
 
+const NON_RELEASE_PREFIXES: &[&str] = &["pr", "issue", "sha", "dev", "build"];
+
+/// Return `true` when `tag` starts with a non-release prefix (`pr-`, `issue-`, `sha-`, `dev-`, `build-`).
+pub fn has_non_release_prefix(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    NON_RELEASE_PREFIXES.iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.starts_with('-') || rest.starts_with('_') || rest.starts_with('/')
+        })
+    })
+}
+
 fn prefixed_version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]+[-_/][vV]?(\d.*)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z._-]*)[-_/][vV]?(\d+\.\d+.*)$").unwrap())
 }
 
 /// Normalize a version string by stripping optional tag prefixes and leading `v`/`V`.
@@ -37,9 +49,11 @@ pub fn normalize_version(raw: &str, tag_prefix: Option<&str>) -> String {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest;
         }
-    } else if let Some(caps) = prefixed_version_regex().captures(s) {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().to_string();
+    } else if !has_non_release_prefix(s) {
+        if let Some(caps) = prefixed_version_regex().captures(s) {
+            if let Some(m) = caps.get(2) {
+                return m.as_str().to_string();
+            }
         }
     }
 
@@ -108,7 +122,7 @@ fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
     };
 
     let segments: Vec<&str> = core.split('.').collect();
-    if segments.is_empty() || segments.iter().any(|seg| seg.is_empty()) {
+    if segments.len() < 2 || segments.iter().any(|seg| seg.is_empty()) {
         return None;
     }
     let parts = segments
@@ -196,7 +210,65 @@ mod tests {
         assert_eq!(normalize_version("v1.2.3", None), "1.2.3");
         assert_eq!(normalize_version("V2.0.0", None), "2.0.0");
         assert_eq!(normalize_version("app-v1.2.3", None), "1.2.3");
+        assert_eq!(normalize_version("cli-v1.2.3", None), "1.2.3");
+        assert_eq!(normalize_version("release-1.2.3", None), "1.2.3");
+        assert_eq!(
+            normalize_version("my-app-v1.2.3-beta-7", None),
+            "1.2.3-beta-7"
+        );
+        assert_eq!(normalize_version("tool_1.4.0", None), "1.4.0");
+        assert_eq!(normalize_version("pkg/v2.1.0", None), "2.1.0");
         assert_eq!(normalize_version("rel-2.4.0", Some("rel-")), "2.4.0");
+        assert_eq!(normalize_version("dev-1.2.3", Some("dev-")), "1.2.3");
+    }
+
+    #[test]
+    fn normalize_preserves_embedded_digits_and_rejects_non_release_prefixes() {
+        assert_eq!(normalize_version("v2.29.0-beta-7", None), "2.29.0-beta-7");
+        assert_eq!(
+            normalize_version("2024.10.22-7ca5933", None),
+            "2024.10.22-7ca5933"
+        );
+        assert_eq!(normalize_version("1.2.3-0.1", None), "1.2.3-0.1");
+
+        for raw in [
+            "pr-638",
+            "issue-681",
+            "sha-9996662",
+            "dev-1.2.3",
+            "build-2.0.0",
+            "PR-1.2.3",
+        ] {
+            assert!(has_non_release_prefix(raw), "expected non-release: {raw}");
+            assert_eq!(normalize_version(raw, None), raw);
+            assert_eq!(compare_version_order(raw, raw, None), None);
+        }
+    }
+
+    #[test]
+    fn dotted_version_requires_at_least_two_segments_and_handles_calver() {
+        assert_eq!(parse_dotted_version("638"), None);
+        assert_eq!(parse_dotted_version("681"), None);
+        assert!(parse_dotted_version("1.2").is_some());
+        assert_eq!(compare_version_order("638", "0.19.0", None), None);
+        assert_eq!(
+            compare_versions(
+                "2024.10.22-7ca5933",
+                "2024.11.01-abcdef0",
+                UpstreamKind::Oci,
+                None
+            ),
+            VersionStatus::Outdated
+        );
+        assert_eq!(
+            compare_versions(
+                "2024.10.22-7ca5933",
+                "2024.10.22-7ca5933",
+                UpstreamKind::Oci,
+                None
+            ),
+            VersionStatus::UpToDate
+        );
     }
 
     #[test]

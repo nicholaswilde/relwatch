@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::time::timeout;
 
 use crate::upstream::UpstreamRelease;
-use crate::version::compare_version_order;
+use crate::version::{compare_version_order, has_non_release_prefix};
 
 const IGNORED_TAGS: &[&str] = &[
     "latest", "edge", "nightly", "dev", "main", "master", "beta", "stable", "canary",
@@ -190,6 +190,7 @@ pub fn select_highest_version_tag(tags: &[String]) -> Option<String> {
                 && !lower.ends_with(".att")
                 && !lower.ends_with(".sbom")
                 && !lower.starts_with("sha256-")
+                && !has_non_release_prefix(tag)
                 && tag.chars().any(|c| c.is_ascii_digit())
                 && compare_version_order(tag, tag, None).is_some()
         })
@@ -216,6 +217,23 @@ mod tests {
         assert_eq!(
             select_highest_version_tag(&tags).as_deref(),
             Some("v1.10.0")
+        );
+    }
+
+    #[test]
+    fn select_highest_tag_ignores_non_release_prefixes() {
+        let tags = vec![
+            "v0.19.0".to_string(),
+            "v2.45.0".to_string(),
+            "pr-638".to_string(),
+            "issue-681".to_string(),
+            "sha-9996662".to_string(),
+            "dev-9.9.9".to_string(),
+            "build-9.9.9".to_string(),
+        ];
+        assert_eq!(
+            select_highest_version_tag(&tags).as_deref(),
+            Some("v2.45.0")
         );
     }
 
