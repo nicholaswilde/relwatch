@@ -130,6 +130,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                 all,
                 group,
                 mark_read,
+                mark_read_all,
             } => {
                 execute_notify(
                     &cfg.targets,
@@ -137,6 +138,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         all: *all,
                         group: group.as_deref(),
                         mark_read: *mark_read,
+                        mark_read_all: *mark_read_all,
                         concurrency: cfg.concurrency,
                         output: cfg.output,
                         outdated_only: cli.outdated_only,

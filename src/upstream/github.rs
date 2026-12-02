@@ -7,10 +7,11 @@ use serde::Deserialize;
 use tokio::time::timeout;
 
 use crate::config::UpstreamKind;
-use crate::upstream::{BoxFuture, Upstream, UpstreamRelease};
+use crate::upstream::{parse_next_link, BoxFuture, Upstream, UpstreamRelease};
 use crate::version::extract_notification_version;
 
 const DEFAULT_API_BASE: &str = "https://api.github.com";
+const DEFAULT_MAX_GITHUB_PAGES: usize = 20;
 
 /// Resolved GitHub token source (without exposing raw token values).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +74,7 @@ pub struct GitHubClient {
     client: reqwest::Client,
     token: Option<String>,
     timeout: Duration,
+    max_pages: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,7 +161,13 @@ impl GitHubClient {
             client,
             token,
             timeout,
+            max_pages: DEFAULT_MAX_GITHUB_PAGES,
         }
+    }
+
+    pub fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages.max(1);
+        self
     }
 
     fn build_headers(&self) -> Result<HeaderMap, String> {
@@ -180,7 +188,10 @@ impl GitHubClient {
         Ok(headers)
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
+    async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<(T, HeaderMap), String> {
         let headers = self.build_headers()?;
         let resp = timeout(self.timeout, self.client.get(url).headers(headers).send())
             .await
@@ -199,9 +210,16 @@ impl GitHubClient {
             ));
         }
 
-        resp.json::<T>()
+        let resp_headers = resp.headers().clone();
+        let data = resp
+            .json::<T>()
             .await
-            .map_err(|err| format!("failed parsing GitHub JSON from {url}: {err}"))
+            .map_err(|err| format!("failed parsing GitHub JSON from {url}: {err}"))?;
+        Ok((data, resp_headers))
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
+        self.get_json_with_headers(url).await.map(|(data, _)| data)
     }
 
     pub async fn latest_release(&self, repo: &str) -> Result<UpstreamRelease, String> {
@@ -243,35 +261,67 @@ impl GitHubClient {
         })
     }
 
+    /// Fetch paginated GitHub notifications filtered to `Release` without fallback lookups.
+    pub async fn fetch_release_threads(
+        &self,
+        all: bool,
+    ) -> Result<Vec<NotificationThread>, String> {
+        let mut url = if all {
+            format!("{}/notifications?all=true&per_page=100", self.api_base)
+        } else {
+            format!("{}/notifications?per_page=100", self.api_base)
+        };
+        let mut release_threads = Vec::new();
+
+        for _ in 0..self.max_pages {
+            let (threads, headers): (Vec<NotificationThread>, HeaderMap) =
+                self.get_json_with_headers(&url).await?;
+            let empty_page = threads.is_empty();
+            for thread in threads {
+                let is_release = thread.reason.eq_ignore_ascii_case("release")
+                    || thread
+                        .subject
+                        .subject_type
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("release"));
+                if is_release {
+                    release_threads.push(thread);
+                }
+            }
+
+            let Some(next) = parse_next_link(&headers, &url) else {
+                break;
+            };
+            if empty_page || next == url {
+                break;
+            }
+            url = next;
+        }
+
+        Ok(release_threads)
+    }
+
+    /// Resolve a release notification's version from its title or fallback release endpoints.
+    pub async fn resolve_notification_version(
+        &self,
+        thread: &NotificationThread,
+    ) -> Result<String, String> {
+        match extract_notification_version(&thread.subject.title) {
+            Some(v) => Ok(v),
+            None => self.resolve_notification_fallback(thread).await,
+        }
+    }
+
     /// Fetch GitHub notifications filtered to `Release`, resolving fallback release versions.
     pub async fn fetch_release_notifications(
         &self,
         all: bool,
     ) -> Result<Vec<ReleaseNotification>, String> {
-        let url = if all {
-            format!("{}/notifications?all=true", self.api_base)
-        } else {
-            format!("{}/notifications", self.api_base)
-        };
-        let threads: Vec<NotificationThread> = self.get_json(&url).await?;
+        let threads = self.fetch_release_threads(all).await?;
         let mut results = Vec::new();
 
         for thread in threads {
-            let is_release = thread.reason.eq_ignore_ascii_case("release")
-                || thread
-                    .subject
-                    .subject_type
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("release"));
-            if !is_release {
-                continue;
-            }
-
-            let version = match extract_notification_version(&thread.subject.title) {
-                Some(v) => v,
-                None => self.resolve_notification_fallback(&thread).await?,
-            };
-
+            let version = self.resolve_notification_version(&thread).await?;
             results.push(ReleaseNotification {
                 thread_id: thread.id,
                 repo_full_name: thread.repository.full_name,

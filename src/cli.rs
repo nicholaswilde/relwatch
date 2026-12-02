@@ -88,9 +88,13 @@ pub enum Commands {
         #[arg(short, long)]
         group: Option<String>,
 
-        /// Mark matched GitHub notifications as read
+        /// Mark matched GitHub notifications as read only when target is up-to-date or ahead
         #[arg(long, default_value_t = false)]
         mark_read: bool,
+
+        /// Mark all matched GitHub notifications as read unconditionally (including outdated or errored)
+        #[arg(long, default_value_t = false)]
+        mark_read_all: bool,
     },
 
     /// Scan Docker Compose files for floating tags and check upstream OCI tags
@@ -208,8 +212,20 @@ mod tests {
             Commands::Notify {
                 all: true,
                 group: Some(ref g),
-                mark_read: true
+                mark_read: true,
+                mark_read_all: false,
             } if g == "apps"
+        ));
+
+        let notify_all = Cli::try_parse_from(["relwatch", "notify", "--mark-read-all"]).unwrap();
+        assert!(matches!(
+            notify_all.command,
+            Commands::Notify {
+                all: false,
+                group: None,
+                mark_read: false,
+                mark_read_all: true,
+            }
         ));
 
         let compose =

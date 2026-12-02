@@ -188,16 +188,15 @@ async fn github_notifications_matching_fallback_and_mark_read() {
 
     Mock::given(method("GET"))
         .and(path("/repos/acme/fallback/releases/9"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "tag_name": "v3.0.0"
-        })))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
 
     Mock::given(method("PATCH"))
         .and(path("/notifications/threads/101"))
         .respond_with(ResponseTemplate::new(205))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -234,6 +233,7 @@ async fn github_notifications_matching_fallback_and_mark_read() {
             all: false,
             group: None,
             mark_read: true,
+            mark_read_all: false,
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -578,4 +578,282 @@ async fn oci_link_pagination_page_cap_and_prerelease_filtering() {
     let rows: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(rows[0]["upstream"], "v2.29.0-rc.1");
     assert_eq!(rows[0]["status"], "outdated");
+}
+
+#[tokio::test]
+async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
+    let server = MockServer::start().await;
+
+    // Page 1 -> Link rel="next" to page 2
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .and(query_param("per_page", "100"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "t-up",
+                "reason": "release",
+                "updated_at": "2026-01-03T00:00:00Z",
+                "subject": {
+                    "title": "v1.0.0",
+                    "type": "Release",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/uptodate" }
+            },
+            {
+                "id": "t-ahead",
+                "reason": "release",
+                "updated_at": "2026-01-03T00:00:00Z",
+                "subject": {
+                    "title": "v1.0.0",
+                    "type": "Release",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/ahead" }
+            },
+            {
+                "id": "t-matched-err",
+                "reason": "release",
+                "updated_at": "2026-01-03T00:00:00Z",
+                "subject": {
+                    "title": "Security bulletin",
+                    "type": "Release",
+                    "url": format!("{}/repos/acme/broken-rel/releases/1", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/broken-rel" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    format!(
+                        "<{}/notifications?per_page=100&page=2>; rel=\"next\"",
+                        server.uri()
+                    ),
+                )
+                .set_body_json(serde_json::json!([
+                    {
+                        "id": "t-unmatched-fail",
+                        "reason": "release",
+                        "updated_at": "2026-01-01T00:00:00Z",
+                        "subject": {
+                            "title": "Announcement",
+                            "type": "Release",
+                            "url": format!("{}/repos/other/unmatched/releases/1", server.uri()),
+                            "latest_comment_url": null
+                        },
+                        "repository": { "full_name": "other/unmatched" }
+                    },
+                    {
+                        "id": "t-dedup-old",
+                        "reason": "release",
+                        "updated_at": "2026-01-01T00:00:00Z",
+                        "subject": {
+                            "title": "v1.4.0",
+                            "type": "Release",
+                            "url": null,
+                            "latest_comment_url": null
+                        },
+                        "repository": { "full_name": "acme/dedup" }
+                    },
+                    {
+                        "id": "t-dedup-new",
+                        "reason": "release",
+                        "updated_at": "2026-01-02T00:00:00Z",
+                        "subject": {
+                            "title": "v1.5.0",
+                            "type": "Release",
+                            "url": null,
+                            "latest_comment_url": null
+                        },
+                        "repository": { "full_name": "acme/dedup" }
+                    }
+                ])),
+        )
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+
+    // Unmatched repo fallback MUST NEVER be called
+    Mock::given(method("GET"))
+        .and(path("/repos/other/unmatched/releases/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Matched repo fallback errors (500) must produce RowStatus::Error without aborting
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/broken-rel/releases/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/broken-rel/releases/latest"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    // Probes: dedup target probed ONCE per run (2 runs total = 2)
+    Mock::given(method("GET"))
+        .and(path("/probe/dedup"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.4.0"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe/uptodate"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe/ahead"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("2.0.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe/broken"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Safe --mark-read: marks up-to-date and ahead (1 each), skips outdated and error in run 1.
+    // Run 2 (--mark-read-all): marks ALL threads including outdated and error -> total 2 for up/ahead, 1 for outdated/err.
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/t-up"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/t-ahead"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/t-dedup-old"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/t-dedup-new"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/t-matched-err"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = no_proxy_client();
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client.clone(),
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+    let ctx = ProbeContext {
+        timeout: Duration::from_secs(5),
+        pve_exec: PveExecMode::SshPct,
+        http_client: client,
+    };
+
+    let targets = vec![
+        http_target(
+            "dedup-app",
+            "acme/dedup",
+            format!("{}/probe/dedup", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "up-app",
+            "acme/uptodate",
+            format!("{}/probe/uptodate", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "ahead-app",
+            "acme/ahead",
+            format!("{}/probe/ahead", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "broken-app",
+            "acme/broken-rel",
+            format!("{}/probe/broken", server.uri()),
+            UpstreamKind::Release,
+        ),
+    ];
+
+    // Run 1: safe --mark-read
+    let mut out1 = Vec::new();
+    execute_notify(
+        &targets,
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: true,
+            mark_read_all: false,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+        },
+        &ctx,
+        &gh,
+        &mut out1,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&out1).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+    assert_eq!(arr[0]["name"], "dedup-app");
+    assert_eq!(arr[0]["notified"], "1.5.0");
+    assert_eq!(arr[0]["status"], "outdated");
+    assert_eq!(arr[1]["name"], "up-app");
+    assert_eq!(arr[1]["status"], "up-to-date");
+    assert_eq!(arr[2]["name"], "ahead-app");
+    assert_eq!(arr[2]["status"], "ahead");
+    assert_eq!(arr[3]["name"], "broken-app");
+    assert_eq!(arr[3]["status"], "error");
+
+    // Run 2: --mark-read-all marks outdated + error threads too
+    let mut out2 = Vec::new();
+    execute_notify(
+        &targets,
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: true,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+        },
+        &ctx,
+        &gh,
+        &mut out2,
+    )
+    .await
+    .unwrap();
 }

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -10,17 +11,52 @@ use crate::config::TargetConfig;
 use crate::error::{RelwatchError, Result};
 use crate::output::{render_notify_rows, NotifyRow, RowStatus};
 use crate::probe::{probe_target, ProbeContext};
-use crate::upstream::github::GitHubClient;
-use crate::version::compare_versions;
+use crate::upstream::github::{GitHubClient, NotificationThread};
+use crate::version::{compare_version_order, compare_versions};
 
 pub struct NotifyOptions<'a> {
     pub all: bool,
     pub group: Option<&'a str>,
     pub mark_read: bool,
+    pub mark_read_all: bool,
     pub concurrency: usize,
     pub output: OutputFormat,
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
+}
+
+struct DedupTarget {
+    target_idx: usize,
+    repo_full_name: String,
+    best_version: std::result::Result<String, String>,
+    best_updated_at: Option<String>,
+    all_thread_ids: Vec<String>,
+    resolved_thread_ids: Vec<String>,
+}
+
+fn push_unique_id(list: &mut Vec<String>, id: &str) {
+    if !list.iter().any(|existing| existing == id) {
+        list.push(id.to_string());
+    }
+}
+
+fn should_replace_candidate(
+    current: &std::result::Result<String, String>,
+    current_updated_at: &Option<String>,
+    cand: &std::result::Result<String, String>,
+    cand_updated_at: &Option<String>,
+    tag_prefix: Option<&str>,
+) -> bool {
+    match (current, cand) {
+        (Err(_), Ok(_)) => true,
+        (Ok(_), Err(_)) => false,
+        (Ok(cur), Ok(new)) => match compare_version_order(new, cur, tag_prefix) {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Less) => false,
+            Some(Ordering::Equal) | None => cand_updated_at > current_updated_at,
+        },
+        (Err(_), Err(_)) => cand_updated_at > current_updated_at,
+    }
 }
 
 /// Execute `relwatch notify` to match GitHub release notifications against installed targets.
@@ -31,13 +67,8 @@ pub async fn execute_notify(
     github: &GitHubClient,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let notifications = github
-        .fetch_release_notifications(opts.all)
-        .await
-        .map_err(RelwatchError::Upstream)?;
-
-    let mut targets_by_repo: HashMap<String, Vec<&TargetConfig>> = HashMap::new();
-    for target in all_targets {
+    let mut targets_by_repo: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, target) in all_targets.iter().enumerate() {
         if let Some(g) = opts.group {
             if target.group.as_deref() != Some(g) {
                 continue;
@@ -47,58 +78,172 @@ pub async fn execute_notify(
             targets_by_repo
                 .entry(repo.to_ascii_lowercase())
                 .or_default()
-                .push(target);
+                .push(idx);
         }
     }
 
-    let mut matched = Vec::new();
-    for notif in &notifications {
-        if let Some(targets) = targets_by_repo.get(&notif.repo_full_name.to_ascii_lowercase()) {
-            for target in targets {
-                matched.push((*target, notif));
-            }
-        }
-    }
+    let threads = github
+        .fetch_release_threads(opts.all)
+        .await
+        .map_err(RelwatchError::Upstream)?;
+
+    let matched_threads: Vec<NotificationThread> = threads
+        .into_iter()
+        .filter(|t| targets_by_repo.contains_key(&t.repository.full_name.to_ascii_lowercase()))
+        .collect();
 
     let semaphore = Arc::new(Semaphore::new(opts.concurrency.max(1)));
-    let tasks = matched.into_iter().map(|(target, notif)| {
+    let resolve_tasks = matched_threads.into_iter().map(|thread| {
         let sem = Arc::clone(&semaphore);
         async move {
             let _permit = sem.acquire().await;
-            let probe_res = probe_target(target, probe_ctx).await;
-            if opts.mark_read {
-                let _ = github.mark_notification_read(&notif.thread_id).await;
+            let version_res = github.resolve_notification_version(&thread).await;
+            (thread, version_res)
+        }
+    });
+    let resolved = join_all(resolve_tasks).await;
+
+    let mut deduped: Vec<DedupTarget> = Vec::new();
+    let mut index_by_target: HashMap<usize, usize> = HashMap::new();
+
+    for (thread, version_res) in resolved {
+        let repo_key = thread.repository.full_name.to_ascii_lowercase();
+        let Some(target_indices) = targets_by_repo.get(&repo_key) else {
+            continue;
+        };
+
+        for &target_idx in target_indices {
+            if let Some(&pos) = index_by_target.get(&target_idx) {
+                let entry = &mut deduped[pos];
+                push_unique_id(&mut entry.all_thread_ids, &thread.id);
+                if version_res.is_ok() {
+                    push_unique_id(&mut entry.resolved_thread_ids, &thread.id);
+                }
+                let tag_prefix = all_targets[target_idx].tag_prefix.as_deref();
+                if should_replace_candidate(
+                    &entry.best_version,
+                    &entry.best_updated_at,
+                    &version_res,
+                    &thread.updated_at,
+                    tag_prefix,
+                ) {
+                    entry.best_version = version_res.clone();
+                    entry.best_updated_at = thread.updated_at.clone();
+                }
+            } else {
+                let mut all_thread_ids = Vec::new();
+                push_unique_id(&mut all_thread_ids, &thread.id);
+                let mut resolved_thread_ids = Vec::new();
+                if version_res.is_ok() {
+                    push_unique_id(&mut resolved_thread_ids, &thread.id);
+                }
+                let pos = deduped.len();
+                index_by_target.insert(target_idx, pos);
+                deduped.push(DedupTarget {
+                    target_idx,
+                    repo_full_name: thread.repository.full_name.clone(),
+                    best_version: version_res.clone(),
+                    best_updated_at: thread.updated_at.clone(),
+                    all_thread_ids,
+                    resolved_thread_ids,
+                });
             }
-            match probe_res {
-                Ok(installed) => {
-                    let cmp = compare_versions(
-                        &installed.version,
-                        &notif.version,
-                        target.upstream,
-                        target.tag_prefix.as_deref(),
-                    );
-                    NotifyRow {
-                        name: target.name.clone(),
-                        repo: notif.repo_full_name.clone(),
-                        installed: installed.version,
-                        notified: notif.version.clone(),
-                        status: RowStatus::from(cmp),
-                        upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
+        }
+    }
+
+    let probe_tasks = deduped.into_iter().map(|entry| {
+        let sem = Arc::clone(&semaphore);
+        let target = &all_targets[entry.target_idx];
+        async move {
+            let row = match entry.best_version {
+                Ok(version) => {
+                    let _permit = sem.acquire().await;
+                    match probe_target(target, probe_ctx).await {
+                        Ok(installed) => {
+                            let cmp = compare_versions(
+                                &installed.version,
+                                &version,
+                                target.upstream,
+                                target.tag_prefix.as_deref(),
+                            );
+                            NotifyRow {
+                                name: target.name.clone(),
+                                repo: entry.repo_full_name,
+                                installed: installed.version,
+                                notified: version,
+                                status: RowStatus::from(cmp),
+                                upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
+                            }
+                        }
+                        Err(err) => NotifyRow {
+                            name: target.name.clone(),
+                            repo: entry.repo_full_name,
+                            installed: format!("error: {err}"),
+                            notified: version,
+                            status: RowStatus::Error,
+                            upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
+                        },
                     }
                 }
                 Err(err) => NotifyRow {
                     name: target.name.clone(),
-                    repo: notif.repo_full_name.clone(),
-                    installed: format!("error: {err}"),
-                    notified: notif.version.clone(),
+                    repo: entry.repo_full_name,
+                    installed: "-".to_string(),
+                    notified: format!("error: {err}"),
                     status: RowStatus::Error,
                     upgrade_cmd: target.upgrade_cmd.clone().unwrap_or_default(),
                 },
-            }
+            };
+            (row, entry.all_thread_ids, entry.resolved_thread_ids)
         }
     });
 
-    let all_rows = join_all(tasks).await;
+    let completed = join_all(probe_tasks).await;
+
+    if opts.mark_read_all {
+        let mut to_mark = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, all_ids, _) in &completed {
+            for id in all_ids {
+                if seen.insert(id.clone()) {
+                    to_mark.push(id.clone());
+                }
+            }
+        }
+        let mark_tasks = to_mark.into_iter().map(|tid| {
+            let sem = Arc::clone(&semaphore);
+            async move {
+                let _permit = sem.acquire().await;
+                let _ = github.mark_notification_read(&tid).await;
+            }
+        });
+        join_all(mark_tasks).await;
+    } else if opts.mark_read {
+        let mut thread_eligible: HashMap<String, bool> = HashMap::new();
+        for (row, all_ids, resolved_ids) in &completed {
+            let row_ok = matches!(row.status, RowStatus::UpToDate | RowStatus::Ahead);
+            for id in all_ids {
+                let ok_for_entry = row_ok && resolved_ids.iter().any(|r| r == id);
+                thread_eligible
+                    .entry(id.clone())
+                    .and_modify(|e| *e &= ok_for_entry)
+                    .or_insert(ok_for_entry);
+            }
+        }
+        let mark_tasks = thread_eligible
+            .into_iter()
+            .filter_map(|(tid, eligible)| eligible.then_some(tid))
+            .map(|tid| {
+                let sem = Arc::clone(&semaphore);
+                async move {
+                    let _permit = sem.acquire().await;
+                    let _ = github.mark_notification_read(&tid).await;
+                }
+            });
+        join_all(mark_tasks).await;
+    }
+
+    let all_rows: Vec<NotifyRow> = completed.into_iter().map(|(row, _, _)| row).collect();
     let has_outdated = all_rows
         .iter()
         .any(|r| matches!(r.status, RowStatus::Outdated | RowStatus::Floating));
