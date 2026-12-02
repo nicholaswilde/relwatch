@@ -23,6 +23,7 @@ pub struct NotifyOptions<'a> {
     pub output: OutputFormat,
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
+    pub fail_on_error: bool,
 }
 
 struct DedupTarget {
@@ -244,6 +245,7 @@ pub async fn execute_notify(
     }
 
     let all_rows: Vec<NotifyRow> = completed.into_iter().map(|(row, _, _)| row).collect();
+    let has_errors = all_rows.iter().any(|r| r.status == RowStatus::Error);
     let has_outdated = all_rows
         .iter()
         .any(|r| matches!(r.status, RowStatus::Outdated | RowStatus::Floating));
@@ -264,6 +266,9 @@ pub async fn execute_notify(
 
     render_notify_rows(&visible_rows, opts.output, out)?;
 
+    if opts.fail_on_error && has_errors {
+        return Err(RelwatchError::TargetErrorsFound);
+    }
     if opts.fail_on_outdated && has_outdated {
         return Err(RelwatchError::OutdatedFound);
     }

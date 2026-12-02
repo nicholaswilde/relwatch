@@ -28,14 +28,17 @@ use probe::ProbeContext;
 use upstream::github::{resolve_github_token, GitHubClient};
 use upstream::oci::OciClient;
 
-/// CLI binary entrypoint mapping domain errors to documented exit codes (`0`, `1`, `2`).
+/// CLI binary entrypoint mapping domain errors to documented exit codes (`0`, `1`, `2`, `3`).
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     let mut stdout = io::stdout().lock();
     match run_cli(cli, &mut stdout) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            if !matches!(err, RelwatchError::OutdatedFound) {
+            if !matches!(
+                err,
+                RelwatchError::OutdatedFound | RelwatchError::TargetErrorsFound
+            ) {
                 let _ = writeln!(io::stderr(), "error: {err}");
             }
             ExitCode::from(err.exit_code())
@@ -117,6 +120,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         output: cfg.output,
                         outdated_only: cli.outdated_only,
                         fail_on_outdated: cli.fail_on_outdated,
+                        fail_on_error: cli.fail_on_error,
                         include_prereleases: cli.include_prereleases,
                     },
                     &probe_ctx,
@@ -143,6 +147,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         output: cfg.output,
                         outdated_only: cli.outdated_only,
                         fail_on_outdated: cli.fail_on_outdated,
+                        fail_on_error: cli.fail_on_error,
                     },
                     &probe_ctx,
                     &github,
@@ -162,6 +167,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         output: cfg.output,
                         outdated_only: cli.outdated_only,
                         fail_on_outdated: cli.fail_on_outdated,
+                        fail_on_error: cli.fail_on_error,
                         include_prereleases: cli.include_prereleases,
                     },
                     &oci,

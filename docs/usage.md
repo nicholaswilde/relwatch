@@ -11,6 +11,8 @@
 | `--timeout <SECS>` | `RELWATCH_TIMEOUT` | `15` | Per-probe and HTTP timeout in seconds |
 | `--outdated-only` | - | `false` | Show only outdated, floating, or errored items |
 | `--fail-on-outdated` | - | `false` | Exit with code `2` when outdated or floating items exist |
+| `--fail-on-error` | - | `false` | Exit with code `3` when any probe or upstream lookup errors |
+| `--include-prereleases` | - | `false` | Include pre-release OCI tags (`-alpha`, `-beta`, `-rc`) |
 
 ## :rocket: Subcommands
 
@@ -27,12 +29,13 @@ relwatch check --output json --outdated-only --fail-on-outdated
 
 ### `relwatch notify`
 
-Fetch unread (or `--all`) GitHub notifications filtered to `Release` reasons, match `repository.full_name` against configured targets, probe installed versions, and optionally mark matched threads as read:
+Fetch unread (or `--all`) GitHub notifications filtered to `Release` reasons, match `repository.full_name` against configured targets, probe installed versions, and optionally mark matched threads as read (`--mark-read` marks only `up-to-date` or `ahead` threads; `--mark-read-all` marks all matched threads unconditionally):
 
 ```bash
 relwatch notify
 relwatch notify --all --group tools
 relwatch notify --mark-read
+relwatch notify --mark-read-all
 ```
 
 ### `relwatch compose`
@@ -42,7 +45,9 @@ Recursively scan `compose.yaml` / `docker-compose.yml` files (respecting `.gitig
 ```bash
 relwatch compose .
 relwatch compose /srv/docker --fail-on-outdated
+relwatch compose /srv/docker --fail-on-error
 relwatch compose /srv/docker --ignore-floating
+relwatch compose /srv/docker --include-prereleases
 ```
 
 ### `relwatch list`
@@ -75,6 +80,7 @@ relwatch doctor
 
 | Code | Meaning |
 |---|---|
-| `0` | Success |
-| `1` | Configuration, probe, or runtime error |
+| `0` | Clean (all checks succeeded) |
+| `1` | Configuration or fatal runtime error |
 | `2` | Outdated target or floating Compose tag found with `--fail-on-outdated` |
+| `3` | Target probe or upstream lookup error found with `--fail-on-error` |

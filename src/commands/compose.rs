@@ -21,6 +21,7 @@ pub struct ComposeOptions<'a> {
     pub output: OutputFormat,
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
+    pub fail_on_error: bool,
     pub include_prereleases: bool,
 }
 
@@ -104,6 +105,7 @@ pub async fn execute_compose(
     });
 
     let all_rows = join_all(tasks).await;
+    let has_errors = all_rows.iter().any(|r| r.status == RowStatus::Error);
     let has_outdated_or_floating = all_rows
         .iter()
         .any(|r| matches!(r.status, RowStatus::Outdated | RowStatus::Floating));
@@ -124,6 +126,9 @@ pub async fn execute_compose(
 
     render_compose_rows(&visible_rows, opts.output, out)?;
 
+    if opts.fail_on_error && has_errors {
+        return Err(RelwatchError::TargetErrorsFound);
+    }
     if opts.fail_on_outdated && has_outdated_or_floating {
         return Err(RelwatchError::OutdatedFound);
     }

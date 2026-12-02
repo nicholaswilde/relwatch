@@ -15,6 +15,13 @@ pub enum OutputFormat {
     Plain,
 }
 
+const EXIT_CODES_AFTER_HELP: &str = "\
+Exit Codes:
+  0  Clean (all checks succeeded)
+  1  Configuration or fatal runtime error
+  2  Outdated targets or floating compose tags found (--fail-on-outdated)
+  3  Target probe or upstream lookup errors found (--fail-on-error)";
+
 /// Top-level CLI options and subcommand dispatch for `relwatch`.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "relwatch")]
@@ -22,7 +29,9 @@ pub enum OutputFormat {
     author,
     version = env!("PROJECT_VERSION"),
     about = "Declarative, concurrent CLI for tracking installed vs upstream release versions",
-    long_about = None
+    long_about = None,
+    after_help = EXIT_CODES_AFTER_HELP,
+    after_long_help = EXIT_CODES_AFTER_HELP
 )]
 pub struct Cli {
     /// Path to explicit configuration file (overrides project-local and user global configs)
@@ -52,6 +61,10 @@ pub struct Cli {
     /// Exit with code 2 when outdated targets or floating compose tags are found
     #[arg(long, global = true, default_value_t = false)]
     pub fail_on_outdated: bool,
+
+    /// Exit with code 3 when any target probe or upstream lookup errors
+    #[arg(long, global = true, default_value_t = false)]
+    pub fail_on_error: bool,
 
     /// Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag
     #[arg(long, global = true, default_value_t = false)]
@@ -167,6 +180,8 @@ mod tests {
             "30",
             "--outdated-only",
             "--fail-on-outdated",
+            "--fail-on-error",
+            "--include-prereleases",
             "check",
             "ripgrep",
             "zensical",
@@ -182,6 +197,8 @@ mod tests {
         assert_eq!(cli.timeout, Some(30));
         assert!(cli.outdated_only);
         assert!(cli.fail_on_outdated);
+        assert!(cli.fail_on_error);
+        assert!(cli.include_prereleases);
         match cli.command {
             Commands::Check {
                 targets,

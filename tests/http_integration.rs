@@ -238,6 +238,7 @@ async fn github_notifications_matching_fallback_and_mark_read() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: true,
+            fail_on_error: false,
         },
         &ctx,
         &gh,
@@ -389,6 +390,7 @@ async fn http_probe_json_pointer_and_check_dedup_plus_fault_isolation() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: true,
+            fail_on_error: false,
             include_prereleases: false,
         },
         &ctx,
@@ -567,6 +569,7 @@ async fn oci_link_pagination_page_cap_and_prerelease_filtering() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: false,
+            fail_on_error: false,
             include_prereleases: false,
         },
         &oci,
@@ -815,6 +818,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: false,
+            fail_on_error: false,
         },
         &ctx,
         &gh,
@@ -849,6 +853,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             output: OutputFormat::Json,
             outdated_only: false,
             fail_on_outdated: false,
+            fail_on_error: false,
         },
         &ctx,
         &gh,
@@ -856,4 +861,168 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn fail_on_error_returns_exit_code_three_across_commands() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/ok-ver"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/err-ver"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "n1",
+                "reason": "release",
+                "subject": { "title": "v2.0.0", "type": "Release", "url": null, "latest_comment_url": null },
+                "repository": { "full_name": "acme/app" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/err/tags/list"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext {
+        timeout: Duration::from_secs(5),
+        pve_exec: PveExecMode::SshPct,
+        http_client: client.clone(),
+    };
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5))
+        .with_registry_override("ghcr.io", server.uri());
+
+    let t_outdated = http_target(
+        "app-outdated",
+        "acme/app",
+        format!("{}/ok-ver", server.uri()),
+        UpstreamKind::Release,
+    );
+    let t_err = http_target(
+        "app-err",
+        "acme/app",
+        format!("{}/err-ver", server.uri()),
+        UpstreamKind::Release,
+    );
+
+    // Check: error takes precedence (exit 3) over outdated (exit 2) when both flags are enabled
+    let mut out = Vec::new();
+    let check_err = execute_check(
+        &[t_outdated.clone(), t_err.clone()],
+        CheckOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+            fail_on_error: true,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(check_err, RelwatchError::TargetErrorsFound));
+    assert_eq!(check_err.exit_code(), 3);
+
+    // Check: clean target succeeds even with fail_on_error: true
+    out.clear();
+    execute_check(
+        std::slice::from_ref(&t_outdated),
+        CheckOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: true,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    // Notify: fail_on_error returns exit code 3
+    out.clear();
+    let notify_err = execute_notify(
+        &[t_outdated, t_err],
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+            fail_on_error: true,
+        },
+        &ctx,
+        &gh,
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(notify_err, RelwatchError::TargetErrorsFound));
+    assert_eq!(notify_err.exit_code(), 3);
+
+    // Compose: fail_on_error returns exit code 3
+    let dir = tempfile::tempdir().unwrap();
+    let compose_file = dir.path().join("compose.yaml");
+    std::fs::write(
+        &compose_file,
+        "services:\n  broken:\n    image: ghcr.io/acme/err:1.0.0\n",
+    )
+    .unwrap();
+    out.clear();
+    let compose_err = execute_compose(
+        ComposeOptions {
+            paths: &[compose_file],
+            ignore_floating: false,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: true,
+            include_prereleases: false,
+        },
+        &oci,
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(compose_err, RelwatchError::TargetErrorsFound));
+    assert_eq!(compose_err.exit_code(), 3);
 }

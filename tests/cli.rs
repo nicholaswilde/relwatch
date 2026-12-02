@@ -51,7 +51,9 @@ fn cli_help_and_version() {
         .success()
         .stdout(predicate::str::contains("check"))
         .stdout(predicate::str::contains("compose"))
-        .stdout(predicate::str::contains("notify"));
+        .stdout(predicate::str::contains("notify"))
+        .stdout(predicate::str::contains("--fail-on-error"))
+        .stdout(predicate::str::contains("Exit Codes:"));
 
     let Some(mut ver_cmd) = relwatch_cmd() else {
         return;
