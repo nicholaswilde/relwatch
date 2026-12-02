@@ -93,6 +93,7 @@ fn config_display_paths_and_layered_precedence() {
     assert_eq!(PveExecMode::SshPct.to_string(), "ssh-pct");
     assert_eq!(PveExecMode::Pvectl.to_string(), "pvectl");
     assert_eq!(ProbeKind::Local.to_string(), "local");
+    assert_eq!(ProbeKind::Script.to_string(), "script");
     assert_eq!(ProbeKind::Ssh.to_string(), "ssh");
     assert_eq!(ProbeKind::Pct.to_string(), "pct");
     assert_eq!(ProbeKind::Http.to_string(), "http");
@@ -348,6 +349,15 @@ fn config_validation_rejects_all_invalid_cases() {
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![bad_fb],
+        ..Default::default()
+    })
+    .is_err());
+
+    // script empty cmd
+    let bad_script = sample_target("script1", ProbeKind::Script, UpstreamKind::Release);
+    assert!(check_invalid(RawConfig {
+        defaults: DefaultsConfig::default(),
+        targets: vec![bad_script],
         ..Default::default()
     })
     .is_err());

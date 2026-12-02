@@ -15,6 +15,82 @@ pub struct LocalProbe {
     pub regex: Option<String>,
 }
 
+/// Probe an installed version by executing a custom local command/script and reading stdout.
+#[derive(Clone, Debug)]
+pub struct ScriptProbe {
+    pub cmd: Vec<String>,
+    pub regex: Option<String>,
+}
+
+impl Probe for ScriptProbe {
+    fn probe<'a>(
+        &'a self,
+        ctx: &'a ProbeContext,
+    ) -> BoxFuture<'a, Result<InstalledVersion, String>> {
+        Box::pin(async move {
+            let Some((program, args)) = self.cmd.split_first() else {
+                return Err("script probe requires non-empty 'cmd'".to_string());
+            };
+            if program.trim().is_empty() {
+                return Err("script probe requires non-empty program in 'cmd'".to_string());
+            }
+
+            let exec_program = if ctx.has_path_override()
+                && !program.contains(std::path::MAIN_SEPARATOR)
+                && !program.contains('/')
+            {
+                ctx.resolve_binary(program)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| program.clone())
+            } else {
+                program.clone()
+            };
+
+            let mut command = Command::new(&exec_program);
+            command.args(args).kill_on_drop(true);
+
+            let output = timeout(ctx.timeout, command.output())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "script `{program}` timed out after {}s",
+                        ctx.timeout.as_secs()
+                    )
+                })?
+                .map_err(|err| format!("failed to run script `{program}`: {err}"))?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+            if !output.status.success() {
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("script `{program}` failed with status {}", output.status)
+                };
+                return Err(detail);
+            }
+
+            if stdout.is_empty() {
+                return Err(format!("script `{program}` produced empty stdout"));
+            }
+
+            let version = extract_version(&stdout, self.regex.as_deref()).ok_or_else(|| {
+                format!("could not extract version from script `{program}` stdout")
+            })?;
+
+            Ok(InstalledVersion {
+                version,
+                raw: stdout,
+                source: format!("script:{program}"),
+                bin_path: None,
+            })
+        })
+    }
+}
+
 impl Probe for LocalProbe {
     fn probe<'a>(
         &'a self,
@@ -505,5 +581,145 @@ ruff v0.9.2
             .as_deref(),
             Some("uv tool upgrade ansible-core")
         );
+    }
+
+    #[tokio::test]
+    async fn script_probe_rejects_empty_cmd() {
+        let ctx = ProbeContext::new(
+            Duration::from_secs(2),
+            PveExecMode::SshPct,
+            reqwest::Client::new(),
+        );
+        let empty = ScriptProbe {
+            cmd: Vec::new(),
+            regex: None,
+        };
+        assert!(empty
+            .probe(&ctx)
+            .await
+            .unwrap_err()
+            .contains("non-empty 'cmd'"));
+
+        let blank = ScriptProbe {
+            cmd: vec!["   ".to_string()],
+            regex: None,
+        };
+        assert!(blank
+            .probe(&ctx)
+            .await
+            .unwrap_err()
+            .contains("non-empty program"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn script_probe_extracts_stdout_handles_errors_timeout_and_fallback() {
+        use crate::config::{ProbeKind, ProbeSpec, TargetConfig, UpstreamKind};
+        use crate::probe::probe_target;
+
+        let ctx = ProbeContext::new(
+            Duration::from_secs(2),
+            PveExecMode::SshPct,
+            reqwest::Client::new(),
+        );
+
+        let plain = ScriptProbe {
+            cmd: vec!["sh".into(), "-c".into(), "echo 'v1.4.2'".into()],
+            regex: None,
+        };
+        let res = plain.probe(&ctx).await.unwrap();
+        assert_eq!(res.version, "1.4.2");
+        assert_eq!(res.source, "script:sh");
+
+        let custom = ScriptProbe {
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo 'stderr warning v9.9.9' >&2; echo 'build=2.8.1-rc1'".into(),
+            ],
+            regex: Some(r"build=([0-9]+\.[0-9]+\.[0-9]+)".into()),
+        };
+        let res = custom.probe(&ctx).await.unwrap();
+        assert_eq!(res.version, "2.8.1");
+
+        let empty_out = ScriptProbe {
+            cmd: vec!["sh".into(), "-c".into(), "true".into()],
+            regex: None,
+        };
+        assert!(empty_out
+            .probe(&ctx)
+            .await
+            .unwrap_err()
+            .contains("empty stdout"));
+
+        let nonzero = ScriptProbe {
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo 'scrape failed' >&2; exit 2".into(),
+            ],
+            regex: None,
+        };
+        assert!(nonzero
+            .probe(&ctx)
+            .await
+            .unwrap_err()
+            .contains("scrape failed"));
+
+        let short_ctx = ProbeContext::new(
+            Duration::from_millis(50),
+            PveExecMode::SshPct,
+            reqwest::Client::new(),
+        );
+        let slow = ScriptProbe {
+            cmd: vec!["sh".into(), "-c".into(), "sleep 2".into()],
+            regex: None,
+        };
+        assert!(slow
+            .probe(&short_ctx)
+            .await
+            .unwrap_err()
+            .contains("timed out"));
+
+        let target = TargetConfig {
+            name: "fallback-script".into(),
+            aliases: Vec::new(),
+            group: None,
+            repo: Some("acme/app".into()),
+            image: None,
+            upstream: UpstreamKind::Release,
+            tag_prefix: None,
+            probe_spec: ProbeSpec {
+                probe: ProbeKind::Local,
+                bin: Some("definitely-missing-relwatch-bin".into()),
+                args: None,
+                host: None,
+                user: None,
+                node: None,
+                vmid: None,
+                cmd: None,
+                url: None,
+                regex: None,
+                json_pointer: None,
+            },
+            timeout_secs: None,
+            upgrade_cmd: None,
+            fallback_probe: Some(ProbeSpec {
+                probe: ProbeKind::Script,
+                bin: None,
+                args: None,
+                host: None,
+                user: None,
+                node: None,
+                vmid: None,
+                cmd: Some(vec!["sh".into(), "-c".into(), "echo 'app 3.2.1'".into()]),
+                url: None,
+                regex: None,
+                json_pointer: None,
+            }),
+        };
+        let fb_res = probe_target(&target, &ctx).await.unwrap();
+        assert_eq!(fb_res.version, "3.2.1");
+        assert_eq!(fb_res.source, "script:sh");
     }
 }

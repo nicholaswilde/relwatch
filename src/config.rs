@@ -36,6 +36,7 @@ impl fmt::Display for PveExecMode {
 #[serde(rename_all = "lowercase")]
 pub enum ProbeKind {
     Local,
+    Script,
     Ssh,
     Pct,
     Http,
@@ -46,6 +47,7 @@ impl fmt::Display for ProbeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local => write!(f, "local"),
+            Self::Script => write!(f, "script"),
             Self::Ssh => write!(f, "ssh"),
             Self::Pct => write!(f, "pct"),
             Self::Http => write!(f, "http"),
@@ -681,6 +683,18 @@ fn validate_probe_spec(
                 )));
             }
         }
+        ProbeKind::Script => {
+            if spec
+                .cmd
+                .as_ref()
+                .is_none_or(|c| c.is_empty() || c[0].trim().is_empty())
+            {
+                return Err(RelwatchError::Config(format!(
+                    "'{}': target '{target_name}' {label} 'script' requires non-empty 'cmd'",
+                    path.display()
+                )));
+            }
+        }
         ProbeKind::Ssh => {
             if spec.host.as_deref().unwrap_or("").trim().is_empty() {
                 return Err(RelwatchError::Config(format!(
@@ -1056,5 +1070,107 @@ ignore_images = ["   "]
         )
         .unwrap();
         assert!(load_raw_config(&bad_ignore).is_err());
+    }
+
+    #[test]
+    fn script_probe_validation_and_inheritance() {
+        let dir = tempdir().unwrap();
+        let ok_path = dir.path().join("script_ok.toml");
+        std::fs::write(
+            &ok_path,
+            r#"
+[groups.scrapers]
+probe = "script"
+
+[[targets]]
+name = "homepage"
+group = "scrapers"
+repo = "gethomepage/homepage"
+cmd = ["sh", "-c", "echo v0.9.12"]
+regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+
+[[targets]]
+name = "fallback-app"
+repo = "acme/app"
+probe = "http"
+url = "http://127.0.0.1:9000/version"
+
+[targets.fallback_probe]
+probe = "script"
+cmd = ["sh", "-c", "echo 1.2.3"]
+"#,
+        )
+        .unwrap();
+
+        let raw = load_raw_config(&ok_path).unwrap();
+        assert_eq!(raw.targets[0].probe_spec.probe, ProbeKind::Script);
+        assert_eq!(
+            raw.targets[0].probe_spec.cmd.as_deref(),
+            Some(
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "echo v0.9.12".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            raw.targets[1].fallback_probe.as_ref().map(|fb| fb.probe),
+            Some(ProbeKind::Script)
+        );
+
+        for (name, toml_body) in [
+            (
+                "missing_cmd.toml",
+                r#"
+[[targets]]
+name = "bad1"
+repo = "acme/app"
+probe = "script"
+"#,
+            ),
+            (
+                "empty_cmd.toml",
+                r#"
+[[targets]]
+name = "bad2"
+repo = "acme/app"
+probe = "script"
+cmd = []
+"#,
+            ),
+            (
+                "blank_program.toml",
+                r#"
+[[targets]]
+name = "bad3"
+repo = "acme/app"
+probe = "script"
+cmd = ["   ", "-c", "echo 1.0.0"]
+"#,
+            ),
+            (
+                "bad_fallback.toml",
+                r#"
+[[targets]]
+name = "bad4"
+repo = "acme/app"
+probe = "local"
+bin = "sh"
+
+[targets.fallback_probe]
+probe = "script"
+cmd = []
+"#,
+            ),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, toml_body).unwrap();
+            let err = load_raw_config(&p).unwrap_err();
+            assert!(
+                err.to_string().contains("requires non-empty 'cmd'"),
+                "{name}: {err}"
+            );
+        }
     }
 }

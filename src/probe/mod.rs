@@ -136,6 +136,13 @@ pub async fn run_probe_spec(
             };
             p.probe(ctx).await
         }
+        ProbeKind::Script => {
+            let p = local::ScriptProbe {
+                cmd: spec.cmd.clone().unwrap_or_default(),
+                regex: spec.regex.clone(),
+            };
+            p.probe(ctx).await
+        }
         ProbeKind::Ssh => {
             let p = ssh::SshProbe {
                 host: spec.host.clone().unwrap_or_default(),

@@ -68,8 +68,20 @@ regex = '([0-9.]+)'
 
 ## :jigsaw: Probe & Upstream Modes
 
-- **Probes:** `local` (`bin`, optional `args`, `regex`), `ssh` (`host`, optional `user`, `cmd`, `regex`), `pct` (`node`, `vmid`, `cmd`, `regex`), `http` (`url`, optional `regex` or `json_pointer`), `compose`.
+- **Probes:** `local` (`bin`, optional `args`, `regex`), `script` (`cmd`, optional `regex` applied to stdout), `ssh` (`host`, optional `user`, `cmd`, `regex`), `pct` (`node`, `vmid`, `cmd`, `regex`), `http` (`url`, optional `regex` or `json_pointer`), `compose`.
 - **Upstreams:** `release` (default, GitHub latest release with automatic tag fallback on HTTP 404), `tag` (highest valid SemVer/dotted GitHub tag), `commit` (GitHub default-branch HEAD SHA), `oci` (OCI registry tag lookup via `image` or `repo`).
+
+Example `script` probe for multi-step extraction:
+
+```toml
+[[targets]]
+name = "homepage"
+group = "apps"
+repo = "gethomepage/homepage"
+probe = "script"
+cmd = ["sh", "-c", "curl -fsSL http://192.168.1.47:3000 | ..."]
+regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
+```
 
 ## :label: Group Defaults, Templates, & Aliases
 
