@@ -66,7 +66,7 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub fail_on_error: bool,
 
-    /// Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag
+    /// Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)
     #[arg(long, global = true, default_value_t = false)]
     pub include_prereleases: bool,
 

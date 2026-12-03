@@ -56,7 +56,20 @@ pub fn is_prerelease_tag(tag: &str) -> bool {
 
 fn prefixed_version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z._-]*)[-_/][vV]?(\d+\.\d+.*)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z0-9._-]*?)[-_/][vV]?(\d+\.\d+.*)$").unwrap())
+}
+
+/// Split a prefix-flavored version tag (e.g. `pg14-v0.2.0` -> `("pg14", "0.2.0")`).
+pub fn split_prefixed_version(raw: &str) -> Option<(&str, &str)> {
+    let s = raw.trim();
+    if has_non_release_prefix(s) {
+        return None;
+    }
+    if (s.starts_with('v') || s.starts_with('V')) && parse_dotted_version(&s[1..]).is_some() {
+        return None;
+    }
+    let caps = prefixed_version_regex().captures(s)?;
+    Some((caps.get(1)?.as_str(), caps.get(2)?.as_str()))
 }
 
 /// Normalize a version string by stripping optional tag prefixes and leading `v`/`V`.
@@ -66,12 +79,8 @@ pub fn normalize_version(raw: &str, tag_prefix: Option<&str>) -> String {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest;
         }
-    } else if !has_non_release_prefix(s) {
-        if let Some(caps) = prefixed_version_regex().captures(s) {
-            if let Some(m) = caps.get(2) {
-                return m.as_str().to_string();
-            }
-        }
+    } else if let Some((_, ver)) = split_prefixed_version(s) {
+        return ver.to_string();
     }
 
     s.strip_prefix('v')
@@ -126,7 +135,7 @@ struct DottedVersion {
     prerelease: Option<String>,
 }
 
-fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
+fn parse_dotted_version_min_segments(input: &str, min_segments: usize) -> Option<DottedVersion> {
     let without_build = input.split('+').next()?.trim();
     if without_build.is_empty() {
         return None;
@@ -139,7 +148,7 @@ fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
     };
 
     let segments: Vec<&str> = core.split('.').collect();
-    if segments.len() < 2 || segments.iter().any(|seg| seg.is_empty()) {
+    if segments.len() < min_segments || segments.iter().any(|seg| seg.is_empty()) {
         return None;
     }
     let parts = segments
@@ -148,6 +157,23 @@ fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
         .collect::<Option<Vec<u64>>>()?;
 
     Some(DottedVersion { parts, prerelease })
+}
+
+fn parse_dotted_version(input: &str) -> Option<DottedVersion> {
+    parse_dotted_version_min_segments(input, 2)
+}
+
+fn parse_partial_dotted_version(input: &str) -> Option<DottedVersion> {
+    parse_dotted_version_min_segments(input, 1)
+}
+
+/// Order two OCI version strings allowing single-segment major tags (e.g. `17`, `7-alpine`).
+pub fn compare_oci_partial_order(a: &str, b: &str) -> Option<Ordering> {
+    let na = normalize_version(a, None);
+    let nb = normalize_version(b, None);
+    let da = parse_partial_dotted_version(&na)?;
+    let db = parse_partial_dotted_version(&nb)?;
+    Some(compare_dotted(&da, &db))
 }
 
 fn compare_dotted(a: &DottedVersion, b: &DottedVersion) -> Ordering {
@@ -185,6 +211,50 @@ pub fn compare_version_order(a: &str, b: &str, tag_prefix: Option<&str>) -> Opti
     None
 }
 
+fn ordering_to_status(ord: Ordering) -> VersionStatus {
+    match ord {
+        Ordering::Equal => VersionStatus::UpToDate,
+        Ordering::Less => VersionStatus::Outdated,
+        Ordering::Greater => VersionStatus::Ahead,
+    }
+}
+
+fn compare_oci_versions(
+    installed: &str,
+    upstream: &str,
+    tag_prefix: Option<&str>,
+) -> VersionStatus {
+    let na = normalize_version(installed, tag_prefix);
+    let nb = normalize_version(upstream, tag_prefix);
+    let (Some(da), Some(db)) = (
+        parse_partial_dotted_version(&na),
+        parse_partial_dotted_version(&nb),
+    ) else {
+        return if na == nb {
+            VersionStatus::UpToDate
+        } else {
+            VersionStatus::Unknown
+        };
+    };
+
+    if da.parts.len() < db.parts.len() {
+        return match da.parts.as_slice().cmp(&db.parts[..da.parts.len()]) {
+            Ordering::Less => VersionStatus::Outdated,
+            Ordering::Greater => VersionStatus::Ahead,
+            Ordering::Equal => match (is_prerelease_tag(installed), is_prerelease_tag(upstream)) {
+                (true, false) => VersionStatus::Outdated,
+                (false, true) => VersionStatus::Ahead,
+                _ => VersionStatus::UpToDate,
+            },
+        };
+    }
+
+    ordering_to_status(
+        compare_version_order(installed, upstream, tag_prefix)
+            .unwrap_or_else(|| compare_dotted(&da, &db)),
+    )
+}
+
 /// Compare an installed version against an upstream version for the given upstream mode.
 pub fn compare_versions(
     installed: &str,
@@ -201,12 +271,12 @@ pub fn compare_versions(
         return VersionStatus::Outdated;
     }
 
+    if mode == UpstreamKind::Oci {
+        return compare_oci_versions(installed, upstream, tag_prefix);
+    }
+
     if let Some(ord) = compare_version_order(installed, upstream, tag_prefix) {
-        return match ord {
-            Ordering::Equal => VersionStatus::UpToDate,
-            Ordering::Less => VersionStatus::Outdated,
-            Ordering::Greater => VersionStatus::Ahead,
-        };
+        return ordering_to_status(ord);
     }
 
     let na = normalize_version(installed, tag_prefix);
@@ -237,6 +307,38 @@ mod tests {
         assert_eq!(normalize_version("pkg/v2.1.0", None), "2.1.0");
         assert_eq!(normalize_version("rel-2.4.0", Some("rel-")), "2.4.0");
         assert_eq!(normalize_version("dev-1.2.3", Some("dev-")), "1.2.3");
+        assert_eq!(normalize_version("pg14-v0.2.0", None), "0.2.0");
+        assert_eq!(
+            normalize_version("pg14-v0.2.0-alpine", None),
+            "0.2.0-alpine"
+        );
+        assert_eq!(
+            split_prefixed_version("pg14-v0.2.0"),
+            Some(("pg14", "0.2.0"))
+        );
+        assert_eq!(split_prefixed_version("v1.2.3-0.1"), None);
+    }
+
+    #[test]
+    fn compare_oci_partial_and_prefix_tracks() {
+        let cases = [
+            ("17", "17.4", VersionStatus::UpToDate),
+            ("17", "19.0", VersionStatus::Outdated),
+            ("7-alpine", "8.12.0-alpine", VersionStatus::Outdated),
+            ("7-alpine", "7.4.2-alpine", VersionStatus::UpToDate),
+            ("7.4-alpine", "7.4.2-alpine", VersionStatus::UpToDate),
+            ("7.4-alpine", "7.5.0-alpine", VersionStatus::Outdated),
+            ("17", "18", VersionStatus::Outdated),
+            ("pg14-v0.2.0", "pg14-v0.3.0", VersionStatus::Outdated),
+            ("pg14-v0.2.0", "pg14-v0.2.0", VersionStatus::UpToDate),
+        ];
+        for (installed, upstream, expected) in cases {
+            assert_eq!(
+                compare_versions(installed, upstream, UpstreamKind::Oci, None),
+                expected,
+                "{installed} vs {upstream}"
+            );
+        }
     }
 
     #[test]

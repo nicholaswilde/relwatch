@@ -14,7 +14,7 @@ use crate::output::{render_notify_rows, NotifyRow, RowStatus};
 use crate::probe::local::{infer_upgrade_cmd, lookup_uv_tool};
 use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::{GitHubClient, NotificationThread};
-use crate::version::{compare_version_order, compare_versions};
+use crate::version::{compare_version_order, compare_versions, is_prerelease_tag};
 
 pub struct NotifyOptions<'a> {
     pub all: bool,
@@ -27,6 +27,7 @@ pub struct NotifyOptions<'a> {
     pub outdated_only: bool,
     pub fail_on_outdated: bool,
     pub fail_on_error: bool,
+    pub include_prereleases: bool,
 }
 
 struct DedupTarget {
@@ -202,8 +203,8 @@ pub async fn execute_notify(
         let sem = Arc::clone(&semaphore);
         async move {
             let _permit = sem.acquire().await;
-            let version_res = github.resolve_notification_version(&thread).await;
-            (thread, version_res)
+            let release_res = github.resolve_notification_release(&thread).await;
+            (thread, release_res)
         }
     });
     let resolved = join_all(resolve_tasks).await;
@@ -211,13 +212,30 @@ pub async fn execute_notify(
     let mut deduped: Vec<DedupTarget> = Vec::new();
     let mut index_by_target: HashMap<usize, usize> = HashMap::new();
 
-    for (thread, version_res) in resolved {
+    for (thread, release_res) in resolved {
         let repo_key = thread.repository.full_name.to_ascii_lowercase();
         let Some(target_indices) = targets_by_repo.get(&repo_key) else {
             continue;
         };
 
         for &target_idx in target_indices {
+            let version_res = match release_res {
+                Ok(ref rel) => {
+                    let prefix = effective_targets[target_idx].tag_prefix.as_deref();
+                    let stripped = prefix
+                        .and_then(|p| rel.version.strip_prefix(p))
+                        .unwrap_or(rel.version.as_str());
+                    if rel.draft
+                        || (!opts.include_prereleases
+                            && (rel.prerelease || is_prerelease_tag(stripped)))
+                    {
+                        continue;
+                    }
+                    Ok(rel.version.clone())
+                }
+                Err(ref err) => Err(err.clone()),
+            };
+
             if let Some(&pos) = index_by_target.get(&target_idx) {
                 let entry = &mut deduped[pos];
                 push_unique_id(&mut entry.all_thread_ids, &thread.id);

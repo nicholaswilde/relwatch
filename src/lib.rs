@@ -94,6 +94,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
     let github = GitHubClient::new(http_client.clone(), token.clone(), timeout);
     let oci = OciClient::new(http_client.clone(), timeout)
         .with_github_token(token)
+        .with_docker_hub_env()
         .with_default_docker_config();
     let probe_ctx = ProbeContext::new(timeout, cfg.pve_exec, http_client);
 
@@ -176,6 +177,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         outdated_only: cli.outdated_only,
                         fail_on_outdated: cli.fail_on_outdated,
                         fail_on_error: cli.fail_on_error,
+                        include_prereleases: cli.include_prereleases,
                     },
                     &probe_ctx,
                     &github,

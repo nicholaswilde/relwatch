@@ -1,22 +1,37 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, USER_AGENT, WWW_AUTHENTICATE};
+use reqwest::header::{AUTHORIZATION, RETRY_AFTER, USER_AGENT, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::timeout;
 
 use crate::probe::compose::{extract_tag_flavor, is_floating_tag};
 use crate::upstream::{parse_next_link, UpstreamRelease};
-use crate::version::{compare_version_order, has_non_release_prefix, is_prerelease_tag};
+use crate::version::{
+    compare_oci_partial_order, compare_version_order, has_non_release_prefix, is_prerelease_tag,
+};
 
 const IGNORED_TAGS: &[&str] = &[
     "latest", "edge", "nightly", "dev", "main", "master", "beta", "stable", "canary",
 ];
 const OCI_PAGE_SIZE: usize = 1000;
 const DEFAULT_MAX_OCI_PAGES: usize = 50;
+const DEFAULT_PER_REGISTRY_CONCURRENCY: usize = 2;
+const DEFAULT_MAX_RETRIES: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const DEFAULT_TOKEN_TTL_SECS: u64 = 300;
+
+#[derive(Clone, Debug)]
+struct CachedBearerToken {
+    token: String,
+    expires_at: Instant,
+}
 
 /// OCI Distribution v2 registry client (Docker Hub, GHCR, LSCR, Quay).
 #[derive(Clone, Debug)]
@@ -27,6 +42,11 @@ pub struct OciClient {
     github_token: Option<String>,
     registry_auths: HashMap<String, String>,
     max_pages: usize,
+    token_cache: Arc<RwLock<HashMap<(String, String), CachedBearerToken>>>,
+    registry_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    per_registry_concurrency: usize,
+    max_retries: usize,
+    retry_base_delay: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +58,7 @@ struct TagsListResponse {
 struct BearerTokenResponse {
     token: Option<String>,
     access_token: Option<String>,
+    expires_in: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +69,8 @@ struct DockerConfigFile {
 #[derive(Debug, Deserialize)]
 struct DockerConfigAuth {
     auth: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,11 +93,29 @@ impl OciClient {
             github_token: None,
             registry_auths: HashMap::new(),
             max_pages: DEFAULT_MAX_OCI_PAGES,
+            token_cache: Arc::new(RwLock::new(HashMap::new())),
+            registry_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            per_registry_concurrency: DEFAULT_PER_REGISTRY_CONCURRENCY,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         }
     }
 
     pub fn with_max_pages(mut self, max_pages: usize) -> Self {
         self.max_pages = max_pages.max(1);
+        self
+    }
+
+    /// Limit concurrent OCI operations per normalized registry host.
+    pub fn with_per_registry_concurrency(mut self, limit: usize) -> Self {
+        self.per_registry_concurrency = limit.max(1);
+        self
+    }
+
+    /// Configure HTTP 429/5xx retry attempts and exponential backoff base delay.
+    pub fn with_retry_policy(mut self, max_retries: usize, base_delay: Duration) -> Self {
+        self.max_retries = max_retries;
+        self.retry_base_delay = base_delay;
         self
     }
 
@@ -112,6 +153,24 @@ impl OciClient {
         self
     }
 
+    /// Supply explicit Docker Hub credentials (`username` + `token`/password) for `registry-1.docker.io`.
+    pub fn with_docker_hub_credentials(self, username: Option<&str>, token: Option<&str>) -> Self {
+        let user = username.map(str::trim).filter(|s| !s.is_empty());
+        let tok = token.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(u), Some(t)) = (user, tok) {
+            let encoded = base64_encode(format!("{u}:{t}").as_bytes());
+            return self.with_registry_auth("registry-1.docker.io", encoded);
+        }
+        self
+    }
+
+    /// Load Docker Hub credentials from `DOCKER_HUB_USERNAME` and `DOCKER_HUB_TOKEN` if both are set.
+    pub fn with_docker_hub_env(self) -> Self {
+        let user = std::env::var("DOCKER_HUB_USERNAME").ok();
+        let tok = std::env::var("DOCKER_HUB_TOKEN").ok();
+        self.with_docker_hub_credentials(user.as_deref(), tok.as_deref())
+    }
+
     /// Load registry credentials from an explicit Docker `config.json` path (ignores missing/invalid files).
     pub fn with_docker_config_path(mut self, path: &Path) -> Self {
         if let Ok(contents) = std::fs::read_to_string(path) {
@@ -122,13 +181,14 @@ impl OciClient {
         self
     }
 
-    /// Load registry credentials from `$DOCKER_CONFIG/config.json` or `$HOME/.docker/config.json` if present.
+    /// Load registry credentials from `$DOCKER_CONFIG/config.json`, `$HOME/.docker/config.json`, or `$USERPROFILE/.docker/config.json` if present.
     pub fn with_default_docker_config(self) -> Self {
         let path = std::env::var_os("DOCKER_CONFIG")
             .filter(|v| !v.is_empty())
             .map(|dir| PathBuf::from(dir).join("config.json"))
             .or_else(|| {
                 std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
                     .filter(|v| !v.is_empty())
                     .map(|home| PathBuf::from(home).join(".docker").join("config.json"))
             });
@@ -198,18 +258,107 @@ impl OciClient {
         })
     }
 
+    async fn registry_semaphore(&self, registry: &str) -> Arc<Semaphore> {
+        let key = normalize_registry_key(registry);
+        let mut guard = self.registry_semaphores.lock().await;
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.per_registry_concurrency))),
+        )
+    }
+
+    async fn cached_bearer_token(&self, registry: &str, scope: &str) -> Option<String> {
+        let key = (normalize_registry_key(registry), scope.to_string());
+        let guard = self.token_cache.read().await;
+        guard
+            .get(&key)
+            .filter(|entry| Instant::now() < entry.expires_at)
+            .map(|entry| entry.token.clone())
+    }
+
+    async fn store_bearer_token(
+        &self,
+        registry: &str,
+        scope: &str,
+        token: String,
+        expires_in: Option<u64>,
+    ) {
+        let ttl_secs = expires_in
+            .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
+            .saturating_sub(5)
+            .max(1);
+        let key = (normalize_registry_key(registry), scope.to_string());
+        let mut guard = self.token_cache.write().await;
+        guard.insert(
+            key,
+            CachedBearerToken {
+                token,
+                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+            },
+        );
+    }
+
+    async fn invalidate_bearer_token(&self, registry: &str, scope: &str) {
+        let key = (normalize_registry_key(registry), scope.to_string());
+        let mut guard = self.token_cache.write().await;
+        guard.remove(&key);
+    }
+
+    async fn send_with_retry<F>(
+        &self,
+        mut build_req: F,
+        timeout_msg: &str,
+        err_prefix: &str,
+    ) -> Result<reqwest::Response, String>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        for attempt in 0..=self.max_retries {
+            let resp = timeout(self.timeout, build_req().send())
+                .await
+                .map_err(|_| timeout_msg.to_string())?
+                .map_err(|err| format!("{err_prefix}: {err}"))?;
+
+            let status = resp.status();
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if retryable && attempt < self.max_retries {
+                let retry_after = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after);
+                let delay = retry_after.unwrap_or_else(|| {
+                    self.retry_base_delay
+                        .saturating_mul(1u32 << attempt.min(6))
+                        .min(MAX_RETRY_DELAY)
+                });
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+        unreachable!("retry loop always returns before exhausting iterations")
+    }
+
     /// Fetch paginated `/v2/{repository}/tags/list` pages following `Link: rel="next"`, with Quay v1 fallback.
     pub async fn fetch_tags(
         &self,
         registry: &str,
         repository: &str,
     ) -> Result<Vec<String>, String> {
+        let _permit = self
+            .registry_semaphore(registry)
+            .await
+            .acquire_owned()
+            .await;
         match self.fetch_v2_tags(registry, repository).await {
             Ok(tags) => Ok(tags),
             Err(v2_err) if registry.eq_ignore_ascii_case("quay.io") => self
                 .fetch_quay_v1_tags(registry, repository)
                 .await
-                .map_err(|_| v2_err),
+                .map_err(|v1_err| format!("{v2_err}; Quay v1 fallback failed: {v1_err}")),
             Err(err) => Err(err),
         }
     }
@@ -220,7 +369,11 @@ impl OciClient {
             self.base_url(registry)
         );
         let mut all_tags = Vec::new();
-        let mut auth_header_val: Option<String> = None;
+        let default_scope = format!("repository:{repository}:pull");
+        let mut auth_header_val: Option<String> = self
+            .cached_bearer_token(registry, &default_scope)
+            .await
+            .map(|tok| format!("Bearer {tok}"));
 
         for _ in 0..self.max_pages {
             let resp = self
@@ -252,23 +405,46 @@ impl OciClient {
         repository: &str,
     ) -> Result<Vec<String>, String> {
         let base = self.base_url(registry);
-        let basic_auth = self.basic_auth_for_registry(registry);
+        let mut basic_auth = self.basic_auth_for_registry(registry);
         let mut all_tags = Vec::new();
+        let timeout_msg = format!("Quay tag lookup timed out for {registry}/{repository}");
+        let err_prefix = format!("Quay tag request failed for {registry}/{repository}");
 
         for page in 1..=self.max_pages {
             let url = format!(
                 "{base}/api/v1/repository/{repository}/tag/?onlyActiveTags=true&limit=100&page={page}"
             );
-            let mut req = self.client.get(&url).header(USER_AGENT, "relwatch/0.1");
-            if let Some(ref b64) = basic_auth {
-                req = req.header(AUTHORIZATION, format!("Basic {b64}"));
+            let mut resp = self
+                .send_with_retry(
+                    || {
+                        let mut req = self.client.get(&url).header(USER_AGENT, "relwatch/0.1");
+                        if let Some(ref b64) = basic_auth {
+                            req = req.header(AUTHORIZATION, format!("Basic {b64}"));
+                        }
+                        req
+                    },
+                    &timeout_msg,
+                    &err_prefix,
+                )
+                .await?;
+
+            if basic_auth.is_some()
+                && matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                )
+            {
+                // Fall back to anonymous Quay v1 lookup when stored credentials are rejected/unscoped.
+                basic_auth = None;
+                resp = self
+                    .send_with_retry(
+                        || self.client.get(&url).header(USER_AGENT, "relwatch/0.1"),
+                        &timeout_msg,
+                        &err_prefix,
+                    )
+                    .await?;
             }
-            let resp = timeout(self.timeout, req.send())
-                .await
-                .map_err(|_| format!("Quay tag lookup timed out for {registry}/{repository}"))?
-                .map_err(|err| {
-                    format!("Quay tag request failed for {registry}/{repository}: {err}")
-                })?;
+
             if !resp.status().is_success() {
                 return Err(format!(
                     "Quay API HTTP {} for {registry}/{repository}",
@@ -296,15 +472,21 @@ impl OciClient {
         repository: &str,
         auth_header_val: &mut Option<String>,
     ) -> Result<reqwest::Response, String> {
-        let mut req = self.client.get(url).header(USER_AGENT, "relwatch/0.1");
-        if let Some(ref val) = auth_header_val {
-            req = req.header(AUTHORIZATION, val.as_str());
-        }
-
-        let resp = timeout(self.timeout, req.send())
-            .await
-            .map_err(|_| format!("OCI lookup timed out for {registry}/{repository}"))?
-            .map_err(|err| format!("OCI request failed for {registry}/{repository}: {err}"))?;
+        let timeout_msg = format!("OCI lookup timed out for {registry}/{repository}");
+        let err_prefix = format!("OCI request failed for {registry}/{repository}");
+        let resp = self
+            .send_with_retry(
+                || {
+                    let mut req = self.client.get(url).header(USER_AGENT, "relwatch/0.1");
+                    if let Some(ref val) = auth_header_val {
+                        req = req.header(AUTHORIZATION, val.as_str());
+                    }
+                    req
+                },
+                &timeout_msg,
+                &err_prefix,
+            )
+            .await?;
 
         let final_resp = if resp.status() == StatusCode::UNAUTHORIZED {
             let www_auth = resp
@@ -312,9 +494,14 @@ impl OciClient {
                 .get(WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let sent_bearer = auth_header_val
+                .as_deref()
+                .is_some_and(|v| v.starts_with("Bearer "));
             let next_auth = match www_auth {
                 Some(ref hdr) if parse_bearer_challenge(hdr).is_some() => {
-                    let token = self.fetch_bearer_token(hdr, registry).await?;
+                    let token = self
+                        .fetch_bearer_token(hdr, registry, repository, sent_bearer)
+                        .await?;
                     format!("Bearer {token}")
                 }
                 Some(ref hdr) => {
@@ -335,17 +522,17 @@ impl OciClient {
                 }
             };
             *auth_header_val = Some(next_auth.clone());
-            timeout(
-                self.timeout,
-                self.client
-                    .get(url)
-                    .header(USER_AGENT, "relwatch/0.1")
-                    .header(AUTHORIZATION, next_auth)
-                    .send(),
+            self.send_with_retry(
+                || {
+                    self.client
+                        .get(url)
+                        .header(USER_AGENT, "relwatch/0.1")
+                        .header(AUTHORIZATION, next_auth.as_str())
+                },
+                &format!("OCI authenticated lookup timed out for {registry}/{repository}"),
+                "OCI authenticated request failed",
             )
-            .await
-            .map_err(|_| format!("OCI authenticated lookup timed out for {registry}/{repository}"))?
-            .map_err(|err| format!("OCI authenticated request failed: {err}"))?
+            .await?
         } else {
             resp
         };
@@ -360,13 +547,78 @@ impl OciClient {
         Ok(final_resp)
     }
 
+    async fn request_bearer_token_http(
+        &self,
+        token_url: &url::Url,
+        basic_auth: Option<&str>,
+    ) -> Result<(String, Option<u64>), String> {
+        let mut resp = self
+            .send_with_retry(
+                || {
+                    let mut req = self.client.get(token_url.clone());
+                    if let Some(b64) = basic_auth {
+                        req = req.header(AUTHORIZATION, format!("Basic {b64}"));
+                    }
+                    req
+                },
+                "OCI token endpoint timed out",
+                "OCI token request failed",
+            )
+            .await?;
+
+        if basic_auth.is_some()
+            && matches!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
+            // Fall back to anonymous pull token when local credentials are rejected/unscoped.
+            resp = self
+                .send_with_retry(
+                    || self.client.get(token_url.clone()),
+                    "OCI token endpoint timed out",
+                    "OCI token request failed",
+                )
+                .await?;
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("OCI token HTTP {}", resp.status().as_u16()));
+        }
+
+        let token_body: BearerTokenResponse = resp
+            .json()
+            .await
+            .map_err(|err| format!("invalid OCI token JSON: {err}"))?;
+        let expires_in = token_body.expires_in;
+        let token = token_body
+            .token
+            .or(token_body.access_token)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "OCI token response missing token".to_string())?;
+        Ok((token, expires_in))
+    }
+
     async fn fetch_bearer_token(
         &self,
         www_authenticate: &str,
         registry: &str,
+        repository: &str,
+        bypass_cache: bool,
     ) -> Result<String, String> {
         let params = parse_bearer_challenge(www_authenticate)
             .ok_or_else(|| format!("unsupported WWW-Authenticate challenge: {www_authenticate}"))?;
+
+        let scope_key = params
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| format!("repository:{repository}:pull"));
+
+        if bypass_cache {
+            self.invalidate_bearer_token(registry, &scope_key).await;
+        } else if let Some(cached) = self.cached_bearer_token(registry, &scope_key).await {
+            return Ok(cached);
+        }
 
         let realm = params
             .get("realm")
@@ -384,43 +636,22 @@ impl OciClient {
         }
 
         let basic_auth = self.basic_auth_for_registry(registry);
-        let mut req = self.client.get(token_url.clone());
-        if let Some(ref b64) = basic_auth {
-            req = req.header(AUTHORIZATION, format!("Basic {b64}"));
-        }
-
-        let mut resp = timeout(self.timeout, req.send())
-            .await
-            .map_err(|_| "OCI token endpoint timed out".to_string())?
-            .map_err(|err| format!("OCI token request failed: {err}"))?;
-
-        if basic_auth.is_some()
-            && matches!(
-                resp.status(),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-            )
-        {
-            // Fall back to anonymous pull token when local credentials are rejected/unscoped.
-            resp = timeout(self.timeout, self.client.get(token_url).send())
-                .await
-                .map_err(|_| "OCI token endpoint timed out".to_string())?
-                .map_err(|err| format!("OCI token request failed: {err}"))?;
-        }
-
-        if !resp.status().is_success() {
-            return Err(format!("OCI token HTTP {}", resp.status().as_u16()));
-        }
-
-        let token_body: BearerTokenResponse = resp
-            .json()
-            .await
-            .map_err(|err| format!("invalid OCI token JSON: {err}"))?;
-        token_body
-            .token
-            .or(token_body.access_token)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| "OCI token response missing token".to_string())
+        let (token, expires_in) = self
+            .request_bearer_token_http(&token_url, basic_auth.as_deref())
+            .await?;
+        self.store_bearer_token(registry, &scope_key, token.clone(), expires_in)
+            .await;
+        Ok(token)
     }
+}
+
+/// Parse numeric `Retry-After` seconds header, capped at `MAX_RETRY_DELAY`.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_DELAY))
 }
 
 /// Normalize a Docker `config.json` registry key to a canonical lowercase host.
@@ -452,12 +683,24 @@ pub fn parse_docker_config_auths(json: &str) -> HashMap<String, String> {
     auths
         .into_iter()
         .filter_map(|(k, v)| {
-            let auth = v.auth?.trim().to_string();
-            if auth.is_empty() {
-                None
-            } else {
-                Some((normalize_registry_key(&k), auth))
-            }
+            let auth = v
+                .auth
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    let user = v
+                        .username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let pass = v
+                        .password
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some(base64_encode(format!("{user}:{pass}").as_bytes()))
+                })?;
+            Some((normalize_registry_key(&k), auth))
         })
         .collect()
 }
@@ -518,25 +761,29 @@ pub fn select_highest_version_tag_filtered(
     select_highest_version_tag_for_flavor(tags, include_prereleases, None)
 }
 
-/// Choose the highest SemVer / dotted-numeric tag matching `flavor` (if any matching flavor tag exists), otherwise falling back across all valid tags.
+fn is_base_oci_version_candidate(tag: &str, include_prereleases: bool) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    !IGNORED_TAGS.iter().any(|ignored| lower == *ignored)
+        && !is_floating_tag(tag)
+        && !lower.ends_with(".sig")
+        && !lower.ends_with(".att")
+        && !lower.ends_with(".sbom")
+        && !lower.starts_with("sha256-")
+        && !has_non_release_prefix(tag)
+        && (include_prereleases || !is_prerelease_tag(tag))
+        && tag.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Choose the highest SemVer / dotted-numeric tag matching `flavor` (if any matching flavor tag exists), otherwise falling back across all valid tags (or major-only tags when no dotted tags exist).
 pub fn select_highest_version_tag_for_flavor(
     tags: &[String],
     include_prereleases: bool,
     flavor: Option<&str>,
 ) -> Option<String> {
-    let mut candidates: Vec<&String> = tags
+    let dotted_candidates: Vec<&String> = tags
         .iter()
         .filter(|tag| {
-            let lower = tag.to_ascii_lowercase();
-            !IGNORED_TAGS.iter().any(|ignored| lower == *ignored)
-                && !is_floating_tag(tag)
-                && !lower.ends_with(".sig")
-                && !lower.ends_with(".att")
-                && !lower.ends_with(".sbom")
-                && !lower.starts_with("sha256-")
-                && !has_non_release_prefix(tag)
-                && (include_prereleases || !is_prerelease_tag(tag))
-                && tag.chars().any(|c| c.is_ascii_digit())
+            is_base_oci_version_candidate(tag, include_prereleases)
                 && compare_version_order(tag, tag, None).is_some()
         })
         .collect();
@@ -545,18 +792,47 @@ pub fn select_highest_version_tag_for_flavor(
         .map(|f| f.trim().to_ascii_lowercase())
         .filter(|f| !f.is_empty())
     {
-        let flavor_matches: Vec<&String> = candidates
+        let mut flavor_matches: Vec<&String> = dotted_candidates
             .iter()
             .copied()
             .filter(|tag| extract_tag_flavor(tag).as_deref() == Some(target_flavor.as_str()))
             .collect();
         if !flavor_matches.is_empty() {
-            candidates = flavor_matches;
+            flavor_matches
+                .sort_by(|a, b| compare_version_order(a, b, None).unwrap_or(Ordering::Equal));
+            return flavor_matches.last().map(|s| (*s).clone());
+        }
+
+        let mut partial_flavor_matches: Vec<&String> = tags
+            .iter()
+            .filter(|tag| {
+                is_base_oci_version_candidate(tag, include_prereleases)
+                    && extract_tag_flavor(tag).as_deref() == Some(target_flavor.as_str())
+                    && compare_oci_partial_order(tag, tag).is_some()
+            })
+            .collect();
+        if !partial_flavor_matches.is_empty() {
+            partial_flavor_matches
+                .sort_by(|a, b| compare_oci_partial_order(a, b).unwrap_or(Ordering::Equal));
+            return partial_flavor_matches.last().map(|s| (*s).clone());
         }
     }
 
-    candidates.sort_by(|a, b| compare_version_order(a, b, None).unwrap_or(Ordering::Equal));
-    candidates.last().map(|s| (*s).clone())
+    if !dotted_candidates.is_empty() {
+        let mut sorted = dotted_candidates;
+        sorted.sort_by(|a, b| compare_version_order(a, b, None).unwrap_or(Ordering::Equal));
+        return sorted.last().map(|s| (*s).clone());
+    }
+
+    let mut partial_candidates: Vec<&String> = tags
+        .iter()
+        .filter(|tag| {
+            is_base_oci_version_candidate(tag, include_prereleases)
+                && compare_oci_partial_order(tag, tag).is_some()
+        })
+        .collect();
+    partial_candidates.sort_by(|a, b| compare_oci_partial_order(a, b).unwrap_or(Ordering::Equal));
+    partial_candidates.last().map(|s| (*s).clone())
 }
 
 #[cfg(test)]
@@ -647,6 +923,26 @@ mod tests {
             select_highest_version_tag_for_flavor(&tags, false, Some("nonexistent")).as_deref(),
             Some("2.19.0-pg18-oss")
         );
+
+        let prefix_tags = vec![
+            "pg14-v0.2.0".to_string(),
+            "pg14-v0.3.0".to_string(),
+            "pg15-v0.4.0".to_string(),
+        ];
+        assert_eq!(
+            select_highest_version_tag_for_flavor(&prefix_tags, false, Some("pg14")).as_deref(),
+            Some("pg14-v0.3.0")
+        );
+
+        let major_only = vec!["16".to_string(), "17".to_string(), "17-alpine".to_string()];
+        assert_eq!(
+            select_highest_version_tag_for_flavor(&major_only, false, None).as_deref(),
+            Some("17")
+        );
+        assert_eq!(
+            select_highest_version_tag_for_flavor(&major_only, false, Some("alpine")).as_deref(),
+            Some("17-alpine")
+        );
     }
 
     #[test]
@@ -656,6 +952,7 @@ mod tests {
             "auths": {
                 "https://index.docker.io/v1/": { "auth": "dXNlcjpwYXNz" },
                 "ghcr.io": { "auth": "dG9rZW46Z2hwX3Rlc3Q=" },
+                "quay.io": { "username": "robot", "password": "secret" },
                 "empty.example": { "auth": "" }
             }
         }"#;
@@ -668,6 +965,18 @@ mod tests {
             auths.get("ghcr.io").map(String::as_str),
             Some("dG9rZW46Z2hwX3Rlc3Q=")
         );
+        assert_eq!(
+            auths.get("quay.io").map(String::as_str),
+            Some("cm9ib3Q6c2VjcmV0")
+        );
         assert!(!auths.contains_key("empty.example"));
+    }
+
+    #[test]
+    fn parse_retry_after_seconds_and_caps_at_max() {
+        assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after(" 0 "), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after("120"), Some(MAX_RETRY_DELAY));
+        assert_eq!(parse_retry_after("invalid"), None);
     }
 }

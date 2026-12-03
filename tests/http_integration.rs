@@ -289,6 +289,7 @@ async fn github_notifications_matching_fallback_and_mark_read() {
             outdated_only: false,
             fail_on_outdated: true,
             fail_on_error: false,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -864,6 +865,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             outdated_only: false,
             fail_on_outdated: false,
             fail_on_error: false,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -900,6 +902,7 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             outdated_only: false,
             fail_on_outdated: false,
             fail_on_error: false,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -1031,6 +1034,7 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
             outdated_only: false,
             fail_on_outdated: true,
             fail_on_error: true,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -1483,6 +1487,7 @@ async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
             outdated_only: false,
             fail_on_outdated: false,
             fail_on_error: false,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -1530,6 +1535,7 @@ async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
             outdated_only: false,
             fail_on_outdated: false,
             fail_on_error: false,
+            include_prereleases: false,
         },
         &ctx,
         &gh,
@@ -1960,4 +1966,576 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
     let fail_str = String::from_utf8(fail_out).unwrap();
     assert!(fail_str.contains("Failed to upgrade app-cmd"));
     assert!(fail_str.contains("Upgraded 0, skipped 0, failed 1."));
+}
+
+#[tokio::test]
+async fn oci_retries_429_and_5xx_caches_bearer_tokens_limits_concurrency_and_preserves_quay_v1_errors(
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::{Request, Respond};
+
+    struct SequenceResponder {
+        calls: AtomicUsize,
+        fail_until: usize,
+        fail_status: u16,
+        retry_after: Option<&'static str>,
+        ok_body: serde_json::Value,
+    }
+
+    impl Respond for SequenceResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_until {
+                let mut tmpl = ResponseTemplate::new(self.fail_status);
+                if let Some(ra) = self.retry_after {
+                    tmpl = tmpl.insert_header("Retry-After", ra);
+                }
+                tmpl
+            } else {
+                ResponseTemplate::new(200).set_body_json(self.ok_body.clone())
+            }
+        }
+    }
+
+    struct ConcurrencyGateResponder {
+        in_flight: AtomicUsize,
+        max_seen: AtomicUsize,
+        ok_body: serde_json::Value,
+    }
+
+    impl Respond for ConcurrencyGateResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_seen.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(self.ok_body.clone())
+        }
+    }
+
+    let server = MockServer::start().await;
+
+    // 1. Docker Hub 429 with Retry-After on token endpoint + 503 on tags endpoint + Docker Hub basic auth
+    Mock::given(method("GET"))
+        .and(path("/hub-token"))
+        .and(header("Authorization", "Basic aHVidXNlcjpodWJ0b2s="))
+        .respond_with(SequenceResponder {
+            calls: AtomicUsize::new(0),
+            fail_until: 1,
+            fail_status: 429,
+            retry_after: Some("0"),
+            ok_body: serde_json::json!({ "token": "hub-jwt", "expires_in": 300 }),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/redis/tags/list"))
+        .and(header("Authorization", "Bearer hub-jwt"))
+        .respond_with(SequenceResponder {
+            calls: AtomicUsize::new(0),
+            fail_until: 1,
+            fail_status: 503,
+            retry_after: None,
+            ok_body: serde_json::json!({ "tags": ["7.4.1", "7.4.2"] }),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/redis/tags/list"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(
+                "Bearer realm=\"{}/hub-token\",service=\"registry.docker.io\",scope=\"repository:library/redis:pull\"",
+                server.uri()
+            ),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Bearer token cached across repeated calls for the same (registry, scope)
+    Mock::given(method("GET"))
+        .and(path("/ghcr-cached-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "cached-ghcr-jwt",
+            "expires_in": 300
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/cached/tags/list"))
+        .and(header("Authorization", "Bearer cached-ghcr-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["v1.0.0", "v1.1.0"]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/cached/tags/list"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(
+                "Bearer realm=\"{}/ghcr-cached-token\",service=\"ghcr.io\",scope=\"repository:acme/cached:pull\"",
+                server.uri()
+            ),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3. Quay v1 preserves actual v1 error instead of returning v2_err, and falls back anonymously if auth rejected
+    Mock::given(method("GET"))
+        .and(path("/v2/broken/repo/tags/list"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repository/broken/repo/tag/"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/pub/repo/tags/list"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repository/pub/repo/tag/"))
+        .and(header("Authorization", "Basic cXVheXVzZXI6cXVheXBhc3M="))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repository/pub/repo/tag/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": [{ "name": "v2.0.0" }],
+            "has_additional": false
+        })))
+        .mount(&server)
+        .await;
+
+    // 4. Per-registry concurrency cap (max 2 concurrent requests to same registry)
+    let gate = Arc::new(ConcurrencyGateResponder {
+        in_flight: AtomicUsize::new(0),
+        max_seen: AtomicUsize::new(0),
+        ok_body: serde_json::json!({ "tags": ["1.0.0"] }),
+    });
+    struct ArcRespond(Arc<ConcurrencyGateResponder>);
+    impl Respond for ArcRespond {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.0.respond(req)
+        }
+    }
+    for i in 0..5 {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/conc/svc{i}/tags/list")))
+            .respond_with(ArcRespond(Arc::clone(&gate)))
+            .mount(&server)
+            .await;
+    }
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_docker_hub_credentials(Some("hubuser"), Some("hubtok"))
+        .with_registry_auth("quay.io", "cXVheXVzZXI6cXVheXBhc3M=")
+        .with_per_registry_concurrency(2)
+        .with_retry_policy(2, Duration::from_millis(10))
+        .with_registry_override("registry-1.docker.io", server.uri())
+        .with_registry_override("ghcr.io", server.uri())
+        .with_registry_override("quay.io", server.uri())
+        .with_registry_override("conc.example", server.uri());
+
+    assert_eq!(
+        oci.latest_tag("registry-1.docker.io", "library/redis")
+            .await
+            .unwrap()
+            .version,
+        "7.4.2"
+    );
+
+    // Second call to ghcr.io/acme/cached skips 401 + token endpoint via cached bearer token
+    assert_eq!(
+        oci.latest_tag("ghcr.io", "acme/cached")
+            .await
+            .unwrap()
+            .version,
+        "v1.1.0"
+    );
+    assert_eq!(
+        oci.latest_tag("ghcr.io", "acme/cached")
+            .await
+            .unwrap()
+            .version,
+        "v1.1.0"
+    );
+
+    let quay_err = oci.fetch_tags("quay.io", "broken/repo").await.unwrap_err();
+    assert!(
+        quay_err.contains("Quay v1 fallback failed: Quay API HTTP 404"),
+        "expected preserved Quay v1 error, got: {quay_err}"
+    );
+    assert_eq!(
+        oci.latest_tag("quay.io", "pub/repo").await.unwrap().version,
+        "v2.0.0"
+    );
+
+    let conc_futs = (0..5).map(|i| {
+        let oci = &oci;
+        async move {
+            let repo = format!("conc/svc{i}");
+            oci.fetch_tags("conc.example", &repo).await
+        }
+    });
+    let conc_res = futures::future::join_all(conc_futs).await;
+    assert!(conc_res.into_iter().all(|r| r.is_ok()));
+    assert!(
+        gate.max_seen.load(Ordering::SeqCst) <= 2,
+        "expected <=2 concurrent requests, saw {}",
+        gate.max_seen.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn notify_prefers_release_api_tag_name_and_filters_prereleases() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "n-gitea",
+                "reason": "release",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "subject": {
+                    "title": "Gitea 28.4.0 security notes",
+                    "type": "Release",
+                    "url": format!("{}/repos/go-gitea/gitea/releases/1", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "go-gitea/gitea" }
+            },
+            {
+                "id": "n-fallback-title",
+                "reason": "release",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "subject": {
+                    "title": "Release v2.1.0",
+                    "type": "Release",
+                    "url": format!("{}/repos/acme/title-fb/releases/1", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/title-fb" }
+            },
+            {
+                "id": "n-prerelease-flag",
+                "reason": "release",
+                "updated_at": "2026-01-03T00:00:00Z",
+                "subject": {
+                    "title": "Release 1.3.1",
+                    "type": "Release",
+                    "url": format!("{}/repos/rtk-ai/rtk/releases/1", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "rtk-ai/rtk" }
+            },
+            {
+                "id": "n-nightly-title",
+                "reason": "release",
+                "updated_at": "2026-01-04T00:00:00Z",
+                "subject": {
+                    "title": "nightly",
+                    "type": "Release",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "lycheeverse/lychee" }
+            },
+            {
+                "id": "n-draft",
+                "reason": "release",
+                "updated_at": "2026-01-05T00:00:00Z",
+                "subject": {
+                    "title": "Draft 9.9.9",
+                    "type": "Release",
+                    "url": format!("{}/repos/acme/draft-app/releases/1", server.uri()),
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "acme/draft-app" }
+            },
+            {
+                "id": "n-beta-title",
+                "reason": "release",
+                "updated_at": "2026-01-06T00:00:00Z",
+                "subject": {
+                    "title": "0.15.0-beta1",
+                    "type": "Release",
+                    "url": null,
+                    "latest_comment_url": null
+                },
+                "repository": { "full_name": "tstack/lnav" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/go-gitea/gitea/releases/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v1.22.3",
+            "prerelease": false,
+            "draft": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/title-fb/releases/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/rtk-ai/rtk/releases/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "1.3.1-rc.709",
+            "prerelease": true,
+            "draft": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/draft-app/releases/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v9.9.9",
+            "prerelease": false,
+            "draft": true
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/ver-1220"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.22.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ver-200"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("2.0.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ver-130"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.3.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ver-0140"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("0.14.0"))
+        .mount(&server)
+        .await;
+
+    let targets = vec![
+        http_target(
+            "gitea",
+            "go-gitea/gitea",
+            format!("{}/ver-1220", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "title-fb",
+            "acme/title-fb",
+            format!("{}/ver-200", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "rtk",
+            "rtk-ai/rtk",
+            format!("{}/ver-130", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "lychee",
+            "lycheeverse/lychee",
+            format!("{}/ver-130", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "draft-app",
+            "acme/draft-app",
+            format!("{}/ver-130", server.uri()),
+            UpstreamKind::Release,
+        ),
+        http_target(
+            "lnav",
+            "tstack/lnav",
+            format!("{}/ver-0140", server.uri()),
+            UpstreamKind::Release,
+        ),
+    ];
+
+    let client = no_proxy_client();
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client.clone(),
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client);
+
+    // Default: excludes prereleases, nightly, and drafts; prefers subject.url tag_name over title
+    let mut out_default = Vec::new();
+    execute_notify(
+        &targets,
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            discover_local: false,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &mut out_default,
+    )
+    .await
+    .unwrap();
+    let default_rows: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(out_default).unwrap()).unwrap();
+    let arr = default_rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "unexpected rows: {default_rows}");
+    assert_eq!(arr[0]["name"], "gitea");
+    assert_eq!(arr[0]["notified"], "v1.22.3");
+    assert_eq!(arr[1]["name"], "title-fb");
+    assert_eq!(arr[1]["notified"], "2.1.0");
+
+    // --include-prereleases: includes prereleases & nightly, still excludes draft
+    let mut out_pre = Vec::new();
+    execute_notify(
+        &targets,
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            discover_local: false,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: true,
+        },
+        &ctx,
+        &gh,
+        &mut out_pre,
+    )
+    .await
+    .unwrap();
+    let pre_rows: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(out_pre).unwrap()).unwrap();
+    let pre_arr = pre_rows.as_array().unwrap();
+    let names: Vec<&str> = pre_arr
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"gitea"));
+    assert!(names.contains(&"title-fb"));
+    assert!(names.contains(&"rtk"));
+    assert!(names.contains(&"lychee"));
+    assert!(names.contains(&"lnav"));
+    assert!(!names.contains(&"draft-app"));
+}
+
+#[tokio::test]
+async fn compose_handles_partial_semver_tracks_and_prefix_flavored_oci_tags() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/library/postgres/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["16.4", "17.4", "19.0"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/redis/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["7.4.2-alpine", "8.12.0-alpine", "8.12.0"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/tensorchord/pgvecto-rs/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["pg14-v0.2.0", "pg14-v0.3.0", "pg15-v0.4.0"]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let compose_file = dir.path().join("compose.yaml");
+    std::fs::write(
+        &compose_file,
+        r#"
+services:
+  pg:
+    image: postgres:17
+  cache:
+    image: redis:7-alpine
+  cache_minor:
+    image: redis:7.4-alpine
+  vec:
+    image: tensorchord/pgvecto-rs:pg14-v0.2.0@sha256:0123456789abcdef
+"#,
+    )
+    .unwrap();
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("registry-1.docker.io", server.uri());
+
+    let mut out = Vec::new();
+    let res = execute_compose(
+        ComposeOptions {
+            paths: &[compose_file],
+            ignore_floating: false,
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+            fail_on_error: true,
+            include_prereleases: false,
+            ignore_images: &[],
+            ignore_paths: &[],
+        },
+        &oci,
+        &mut out,
+    )
+    .await;
+    assert!(matches!(res, Err(RelwatchError::OutdatedFound)));
+
+    let rows: serde_json::Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+
+    let find = |svc: &str| arr.iter().find(|r| r["service"] == svc).unwrap();
+    assert_eq!(find("pg")["upstream"], "19.0");
+    assert_eq!(find("pg")["status"], "outdated");
+
+    assert_eq!(find("cache")["upstream"], "8.12.0-alpine");
+    assert_eq!(find("cache")["status"], "outdated");
+
+    assert_eq!(find("cache_minor")["upstream"], "8.12.0-alpine");
+    assert_eq!(find("cache_minor")["status"], "outdated");
+
+    assert_eq!(find("vec")["upstream"], "pg14-v0.3.0");
+    assert_eq!(find("vec")["status"], "outdated");
 }

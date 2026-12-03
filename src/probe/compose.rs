@@ -169,7 +169,18 @@ fn clean_flavor(raw: &str) -> Option<String> {
     Some(candidate.to_string())
 }
 
-/// Extract a stable track/flavor suffix from an OCI tag (e.g. `2.17.2-pg16` -> `Some("pg16")`, `1.27.3-alpine` -> `Some("alpine")`).
+fn is_numeric_version_core(input: &str) -> bool {
+    let trimmed = input
+        .strip_prefix('v')
+        .or_else(|| input.strip_prefix('V'))
+        .unwrap_or(input);
+    !trimmed.is_empty()
+        && trimmed
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Extract a stable track/flavor prefix or suffix from an OCI tag (e.g. `2.17.2-pg16` -> `Some("pg16")`, `7-alpine` -> `Some("alpine")`, `pg14-v0.2.0` -> `Some("pg14")`).
 pub fn extract_tag_flavor(tag: &str) -> Option<String> {
     let lower = tag.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -189,13 +200,23 @@ pub fn extract_tag_flavor(tag: &str) -> Option<String> {
         }
     }
 
+    if let Some((prefix, ver)) = crate::version::split_prefixed_version(&lower) {
+        let clean_prefix = clean_flavor(prefix);
+        let clean_suf = ver
+            .split_once('-')
+            .filter(|(core, _)| is_numeric_version_core(core))
+            .and_then(|(_, suf)| clean_flavor(suf));
+        return match (clean_prefix, clean_suf) {
+            (Some(p), Some(s)) => Some(format!("{p}-{s}")),
+            (Some(p), None) => Some(p),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+    }
+
     let without_v = lower.strip_prefix('v').unwrap_or(&lower);
     let (core, suffix) = without_v.split_once('-')?;
-    if !has_dotted_version_core(core)
-        || !core
-            .split('.')
-            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !is_numeric_version_core(core) {
         return None;
     }
     clean_flavor(suffix)
@@ -475,6 +496,14 @@ mod tests {
         );
         assert_eq!(extract_tag_flavor("v1.0.0-s6").as_deref(), Some("s6"));
         assert_eq!(extract_tag_flavor("latest-pg16").as_deref(), Some("pg16"));
+        assert_eq!(extract_tag_flavor("7-alpine").as_deref(), Some("alpine"));
+        assert_eq!(extract_tag_flavor("7.4-alpine").as_deref(), Some("alpine"));
+        assert_eq!(extract_tag_flavor("17"), None);
+        assert_eq!(extract_tag_flavor("pg14-v0.2.0").as_deref(), Some("pg14"));
+        assert_eq!(
+            extract_tag_flavor("pg14-v0.2.0-alpine").as_deref(),
+            Some("pg14-alpine")
+        );
         assert_eq!(extract_tag_flavor("2024.10.22-7ca5933"), None);
         assert_eq!(extract_tag_flavor("v2.29.0-rc.1"), None);
         assert_eq!(extract_tag_flavor("v2.29.0-beta-7"), None);

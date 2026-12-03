@@ -92,6 +92,10 @@ struct ReleaseResp {
     tag_name: String,
     html_url: Option<String>,
     published_at: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +156,14 @@ pub struct ReleaseNotification {
     pub repo_full_name: String,
     pub title: String,
     pub version: String,
+}
+
+/// Resolved release metadata for a GitHub notification thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedNotification {
+    pub version: String,
+    pub prerelease: bool,
+    pub draft: bool,
 }
 
 impl GitHubClient {
@@ -349,15 +361,81 @@ impl GitHubClient {
         Ok(release_threads)
     }
 
-    /// Resolve a release notification's version from its title or fallback release endpoints.
+    async fn fetch_release_tag_info(&self, url: &str) -> Option<ResolvedNotification> {
+        let rel = self.get_json::<ReleaseResp>(url).await.ok()?;
+        (!rel.tag_name.trim().is_empty()).then_some(ResolvedNotification {
+            version: rel.tag_name,
+            prerelease: rel.prerelease,
+            draft: rel.draft,
+        })
+    }
+
+    /// Resolve a release notification's authoritative tag and flags from `subject.url` / `latest_comment_url`, falling back to title parsing or latest release.
+    pub async fn resolve_notification_release(
+        &self,
+        thread: &NotificationThread,
+    ) -> Result<ResolvedNotification, String> {
+        let subj_url = thread
+            .subject
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(url) = subj_url {
+            if let Some(rel) = self.fetch_release_tag_info(url).await {
+                return Ok(rel);
+            }
+        }
+
+        if let Some(comment_url) = thread
+            .subject
+            .latest_comment_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Some(*s) != subj_url)
+        {
+            if let Some(rel) = self.fetch_release_tag_info(comment_url).await {
+                return Ok(rel);
+            }
+        }
+
+        if let Some(v) = extract_notification_version(&thread.subject.title) {
+            return Ok(ResolvedNotification {
+                prerelease: is_prerelease_tag(&v),
+                version: v,
+                draft: false,
+            });
+        }
+
+        let trimmed_title = thread.subject.title.trim();
+        if !trimmed_title.is_empty()
+            && !trimmed_title.chars().any(char::is_whitespace)
+            && is_prerelease_tag(trimmed_title)
+        {
+            return Ok(ResolvedNotification {
+                version: trimmed_title.to_string(),
+                prerelease: true,
+                draft: false,
+            });
+        }
+
+        self.latest_release(&thread.repository.full_name)
+            .await
+            .map(|r| ResolvedNotification {
+                version: r.version,
+                prerelease: false,
+                draft: false,
+            })
+    }
+
+    /// Resolve a release notification's version from its release endpoint or title fallback.
     pub async fn resolve_notification_version(
         &self,
         thread: &NotificationThread,
     ) -> Result<String, String> {
-        match extract_notification_version(&thread.subject.title) {
-            Some(v) => Ok(v),
-            None => self.resolve_notification_fallback(thread).await,
-        }
+        self.resolve_notification_release(thread)
+            .await
+            .map(|r| r.version)
     }
 
     /// Fetch GitHub notifications filtered to `Release`, resolving fallback release versions.
@@ -379,25 +457,6 @@ impl GitHubClient {
         }
 
         Ok(results)
-    }
-
-    async fn resolve_notification_fallback(
-        &self,
-        thread: &NotificationThread,
-    ) -> Result<String, String> {
-        if let Some(ref comment_url) = thread.subject.latest_comment_url {
-            if let Ok(rel) = self.get_json::<ReleaseResp>(comment_url).await {
-                return Ok(rel.tag_name);
-            }
-        }
-        if let Some(ref subj_url) = thread.subject.url {
-            if let Ok(rel) = self.get_json::<ReleaseResp>(subj_url).await {
-                return Ok(rel.tag_name);
-            }
-        }
-        self.latest_release(&thread.repository.full_name)
-            .await
-            .map(|r| r.version)
     }
 
     /// Mark a notification thread as read (`PATCH /notifications/threads/{id}`).

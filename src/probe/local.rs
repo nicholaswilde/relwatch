@@ -317,13 +317,27 @@ pub fn resolve_binary_in_paths(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+fn extract_cellar_formula(slash_path: &str) -> Option<&str> {
+    let mut parts = slash_path.split('/').filter(|s| !s.is_empty());
+    while let Some(seg) = parts.next() {
+        if seg.eq_ignore_ascii_case("cellar") {
+            return parts.next().filter(|f| !f.is_empty());
+        }
+    }
+    None
+}
+
 fn classify_path_upgrade_cmd(
     path_str: &str,
     name: &str,
     bin: &str,
     uv_tools: &[UvToolEntry],
 ) -> Option<String> {
-    let norm = path_str.replace('\\', "/").to_ascii_lowercase();
+    let slash_path = path_str.replace('\\', "/");
+    let norm = slash_path.to_ascii_lowercase();
+    if let Some(formula) = extract_cellar_formula(&slash_path) {
+        return Some(format!("brew upgrade {formula}"));
+    }
     if norm.contains("linuxbrew") || norm.contains("homebrew") || norm.contains("/cellar/") {
         return Some(format!("brew upgrade {name}"));
     }
@@ -366,14 +380,14 @@ pub fn infer_upgrade_cmd(
     uv_tools: &[UvToolEntry],
 ) -> Option<String> {
     if let Some(path) = bin_path {
-        if let Some(cmd) = classify_path_upgrade_cmd(path, name, bin, uv_tools) {
-            return Some(cmd);
-        }
         if let Ok(canon) = std::fs::canonicalize(path) {
             let canon_str = canon.to_string_lossy();
             if let Some(cmd) = classify_path_upgrade_cmd(&canon_str, name, bin, uv_tools) {
                 return Some(cmd);
             }
+        }
+        if let Some(cmd) = classify_path_upgrade_cmd(path, name, bin, uv_tools) {
+            return Some(cmd);
         }
     }
 
@@ -581,6 +595,73 @@ ruff v0.9.2
             .as_deref(),
             Some("uv tool upgrade ansible-core")
         );
+    }
+
+    #[test]
+    fn infer_upgrade_cmd_extracts_cellar_formula() {
+        assert_eq!(
+            infer_upgrade_cmd(
+                "task",
+                "task",
+                Some("/home/linuxbrew/.linuxbrew/Cellar/go-task/3.55.0/bin/task"),
+                Some("local:task"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade go-task")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "shuck",
+                "shuck",
+                Some("/home/linuxbrew/.linuxbrew/Cellar/shuck-cli/0.2.12/bin/shuck"),
+                Some("local:shuck"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade shuck-cli")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "mytool",
+                "mytool",
+                Some("/opt/homebrew/Cellar/MyTool/1.0.0/bin/mytool"),
+                Some("local:mytool"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade MyTool")
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cellar_bin_dir = dir
+                .path()
+                .join("linuxbrew")
+                .join("Cellar")
+                .join("go-task")
+                .join("3.55.0")
+                .join("bin");
+            let brew_bin_dir = dir.path().join("linuxbrew").join("bin");
+            std::fs::create_dir_all(&cellar_bin_dir).unwrap();
+            std::fs::create_dir_all(&brew_bin_dir).unwrap();
+            let real_task = cellar_bin_dir.join("task");
+            std::fs::write(&real_task, "#!/bin/sh\necho 3.55.0\n").unwrap();
+            let sym_task = brew_bin_dir.join("task");
+            std::os::unix::fs::symlink(&real_task, &sym_task).unwrap();
+            assert_eq!(
+                infer_upgrade_cmd(
+                    "task",
+                    "task",
+                    Some(&sym_task.to_string_lossy()),
+                    Some("local:task"),
+                    &[]
+                )
+                .as_deref(),
+                Some("brew upgrade go-task")
+            );
+        }
     }
 
     #[tokio::test]
