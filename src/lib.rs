@@ -8,6 +8,7 @@ pub mod upstream;
 pub mod version;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -136,6 +137,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                 node,
                 dry_run,
                 yes,
+                verify,
             } => {
                 execute_upgrade(
                     &cfg.targets,
@@ -146,6 +148,7 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         concurrency: cfg.concurrency,
                         dry_run: *dry_run,
                         yes: *yes,
+                        verify: *verify,
                         fail_on_outdated: cli.fail_on_outdated,
                         fail_on_error: cli.fail_on_error,
                         include_prereleases: cli.include_prereleases,
@@ -163,7 +166,18 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                 mark_read,
                 mark_read_all,
                 discover_local,
+                upgrade,
+                dry_run,
+                yes,
+                scan_compose,
             } => {
+                let mut compose_scan_paths: Vec<PathBuf> =
+                    cfg.compose.scan_paths.iter().map(PathBuf::from).collect();
+                for path in scan_compose {
+                    if !compose_scan_paths.contains(path) {
+                        compose_scan_paths.push(path.clone());
+                    }
+                }
                 execute_notify(
                     &cfg.targets,
                     NotifyOptions {
@@ -172,6 +186,12 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                         mark_read: *mark_read,
                         mark_read_all: *mark_read_all,
                         discover_local: *discover_local,
+                        upgrade: *upgrade,
+                        dry_run: *dry_run,
+                        yes: *yes,
+                        compose_scan_paths: &compose_scan_paths,
+                        compose_ignore_images: &cfg.compose.ignore_images,
+                        compose_ignore_paths: &cfg.compose.ignore_paths,
                         concurrency: cfg.concurrency,
                         output: cfg.output,
                         outdated_only: cli.outdated_only,
@@ -189,9 +209,19 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
                 paths,
                 ignore_floating,
             } => {
+                let default_paths: Vec<PathBuf> = if paths.is_empty() {
+                    cfg.compose.scan_paths.iter().map(PathBuf::from).collect()
+                } else {
+                    Vec::new()
+                };
+                let effective_paths: &[PathBuf] = if paths.is_empty() && !default_paths.is_empty() {
+                    &default_paths
+                } else {
+                    paths
+                };
                 execute_compose(
                     ComposeOptions {
-                        paths,
+                        paths: effective_paths,
                         ignore_floating: *ignore_floating,
                         concurrency: cfg.concurrency,
                         output: cfg.output,

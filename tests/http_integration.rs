@@ -1,13 +1,15 @@
+use std::io::Cursor;
 use std::time::Duration;
 
 use relwatch::cli::OutputFormat;
 use relwatch::commands::check::{execute_check, CheckOptions};
 use relwatch::commands::compose::{execute_compose, ComposeOptions};
-use relwatch::commands::notify::{execute_notify, NotifyOptions};
+use relwatch::commands::notify::{execute_notify, execute_notify_with_io, NotifyOptions};
 use relwatch::commands::upgrade::{execute_upgrade_with_io, UpgradeOptions};
 use relwatch::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig, UpstreamKind};
 use relwatch::error::RelwatchError;
 use relwatch::probe::http::HttpProbe;
+use relwatch::probe::local::parse_uv_tool_entries;
 use relwatch::probe::{Probe, ProbeContext};
 use relwatch::upstream::github::GitHubClient;
 use relwatch::upstream::oci::OciClient;
@@ -284,6 +286,12 @@ async fn github_notifications_matching_fallback_and_mark_read() {
             mark_read: true,
             mark_read_all: false,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -860,6 +868,12 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             mark_read: true,
             mark_read_all: false,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -897,6 +911,12 @@ async fn notify_prefilters_deduplicates_paginates_and_marks_read_safely() {
             mark_read: false,
             mark_read_all: true,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -1029,6 +1049,12 @@ async fn fail_on_error_returns_exit_code_three_across_commands() {
             mark_read: false,
             mark_read_all: false,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 2,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -1482,6 +1508,12 @@ async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
             mark_read: false,
             mark_read_all: false,
             discover_local: true,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -1530,6 +1562,12 @@ async fn notify_discover_local_matches_path_uv_tools_and_infers_upgrade_cmd() {
             mark_read: false,
             mark_read_all: false,
             discover_local: true,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Table,
             outdated_only: false,
@@ -1769,6 +1807,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: true,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1798,6 +1837,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: true,
             yes: false,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1828,6 +1868,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: false,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1856,6 +1897,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: false,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1886,6 +1928,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: false,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1917,6 +1960,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: true,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -1949,6 +1993,7 @@ async fn upgrade_filters_dry_run_prompts_and_handles_missing_and_failing_cmds() 
             concurrency: 4,
             dry_run: false,
             yes: true,
+            verify: false,
             fail_on_outdated: false,
             fail_on_error: false,
             include_prereleases: false,
@@ -2395,6 +2440,12 @@ async fn notify_prefers_release_api_tag_name_and_filters_prereleases() {
             mark_read: false,
             mark_read_all: false,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -2427,6 +2478,12 @@ async fn notify_prefers_release_api_tag_name_and_filters_prereleases() {
             mark_read: false,
             mark_read_all: false,
             discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
             concurrency: 4,
             output: OutputFormat::Json,
             outdated_only: false,
@@ -2538,4 +2595,788 @@ services:
 
     assert_eq!(find("vec")["upstream"], "pg14-v0.3.0");
     assert_eq!(find("vec")["status"], "outdated");
+}
+
+#[tokio::test]
+async fn upgrade_and_check_render_runtime_version_placeholders_and_reject_unsafe_tags() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/installed"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/tool/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.3.4",
+            "html_url": "https://example.invalid/rel",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/evil/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0-rc1;touch",
+            "html_url": "https://example.invalid/evil",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("upgraded.txt");
+    let mut safe_target = http_target(
+        "tool",
+        "acme/tool",
+        format!("{}/installed", server.uri()),
+        UpstreamKind::Release,
+    );
+    #[cfg(unix)]
+    {
+        safe_target.upgrade_cmd = Some(format!(
+            "printf '%s|%s|%s' {{installed}} {{version}} {{tag}} > \"{}\"",
+            marker.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        safe_target.upgrade_cmd = Some(format!(
+            "echo {{installed}}-{{version}}-{{tag}}> \"{}\"",
+            marker.display()
+        ));
+    }
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    // check renders runtime placeholders in JSON notes
+    let mut check_out = Vec::new();
+    execute_check(
+        std::slice::from_ref(&safe_target),
+        CheckOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut check_out,
+    )
+    .await
+    .unwrap();
+    let check_json: serde_json::Value = serde_json::from_slice(&check_out).unwrap();
+    let notes = check_json[0]["notes"].as_str().unwrap();
+    assert!(notes.contains("1.0.0") && notes.contains("2.3.4") && notes.contains("v2.3.4"));
+    assert!(!notes.contains("{version}"));
+
+    // upgrade --dry-run and upgrade -y substitute runtime placeholders
+    let mut dry_out = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    execute_upgrade_with_io(
+        std::slice::from_ref(&safe_target),
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: true,
+            yes: false,
+            verify: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut dry_out,
+    )
+    .await
+    .unwrap();
+    let dry_text = String::from_utf8(dry_out).unwrap();
+    assert!(dry_text.contains("[dry-run] tool (1.0.0 -> v2.3.4):"));
+    assert!(dry_text.contains("2.3.4") && !dry_text.contains("{version}"));
+    assert!(!marker.exists());
+
+    let mut run_out = Vec::new();
+    execute_upgrade_with_io(
+        std::slice::from_ref(&safe_target),
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: false,
+            yes: true,
+            verify: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut run_out,
+    )
+    .await
+    .unwrap();
+    let written = std::fs::read_to_string(&marker).unwrap();
+    assert!(written.contains("1.0.0") && written.contains("2.3.4") && written.contains("v2.3.4"));
+
+    // Unsafe upstream tag is blocked before shell execution
+    let mut evil_target = http_target(
+        "evil",
+        "acme/evil",
+        format!("{}/installed", server.uri()),
+        UpstreamKind::Release,
+    );
+    evil_target.upgrade_cmd = Some("echo {tag}".to_string());
+    let mut evil_out = Vec::new();
+    let err = execute_upgrade_with_io(
+        &[evil_target],
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: false,
+            yes: true,
+            verify: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut evil_out,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("failed"));
+    assert!(String::from_utf8(evil_out)
+        .unwrap()
+        .contains("Failed to prepare upgrade command for evil"));
+}
+
+#[tokio::test]
+async fn upgrade_verify_reprobes_and_reports_success_mismatch_and_probe_error() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/ok/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0",
+            "html_url": "https://example.invalid/ok",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    // Initial probe -> 1.0.0, re-probe -> 2.0.0
+    Mock::given(method("GET"))
+        .and(path("/probe-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("2.0.0"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/stale/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0",
+            "html_url": "https://example.invalid/stale",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-stale"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/err/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0",
+            "html_url": "https://example.invalid/err",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-err"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-err"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let mut t_ok = http_target(
+        "ok",
+        "acme/ok",
+        format!("{}/probe-ok", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_ok.upgrade_cmd = Some("echo ok".to_string());
+
+    let mut t_stale = http_target(
+        "stale",
+        "acme/stale",
+        format!("{}/probe-stale", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_stale.upgrade_cmd = Some("echo noop".to_string());
+
+    let mut t_err = http_target(
+        "err",
+        "acme/err",
+        format!("{}/probe-err", server.uri()),
+        UpstreamKind::Release,
+    );
+    t_err.upgrade_cmd = Some("echo broken".to_string());
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(server.uri(), client.clone(), None, Duration::from_secs(5));
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let mut ok_out = Vec::new();
+    execute_upgrade_with_io(
+        &[t_ok],
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: false,
+            yes: true,
+            verify: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut ok_out,
+    )
+    .await
+    .unwrap();
+    let ok_text = String::from_utf8(ok_out).unwrap();
+    assert!(ok_text.contains("Verified ok (1.0.0 -> 2.0.0)."));
+    assert!(ok_text.contains("Upgraded 1, skipped 0, failed 0."));
+
+    let mut stale_out = Vec::new();
+    let stale_res = execute_upgrade_with_io(
+        &[t_stale],
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: false,
+            yes: true,
+            verify: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut stale_out,
+    )
+    .await;
+    assert!(stale_res.is_err());
+    let stale_text = String::from_utf8(stale_out).unwrap();
+    assert!(stale_text.contains("Verification failed for stale: installed 1.0.0, expected v2.0.0."));
+
+    let mut err_out = Vec::new();
+    let err_res = execute_upgrade_with_io(
+        &[t_err],
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: false,
+            yes: true,
+            verify: true,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut err_out,
+    )
+    .await;
+    assert!(err_res.is_err());
+    assert!(String::from_utf8(err_out)
+        .unwrap()
+        .contains("Verification failed for err: re-probe error:"));
+}
+
+#[tokio::test]
+async fn upgrade_infers_local_cmd_and_notify_upgrade_marks_read_only_on_success() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "n-pass",
+                "reason": "release",
+                "subject": { "title": "v2.0.0", "type": "Release" },
+                "repository": { "full_name": "acme/pass-app" }
+            },
+            {
+                "id": "n-fail",
+                "reason": "release",
+                "subject": { "title": "v2.0.0", "type": "Release" },
+                "repository": { "full_name": "acme/fail-app" }
+            },
+            {
+                "id": "n-uv",
+                "reason": "release",
+                "subject": { "title": "v0.10.0", "type": "Release" },
+                "repository": { "full_name": "astral-sh/ruff" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/astral-sh/ruff/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v0.10.0",
+            "html_url": "https://example.invalid/ruff",
+            "published_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("1.0.0"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/n-pass"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/n-fail"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/notifications/threads/n-uv"))
+        .respond_with(ResponseTemplate::new(205))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone())
+        .with_path_dirs(vec![])
+        .with_uv_tools(parse_uv_tool_entries("ruff v0.9.0\n- ruff\n"));
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client.clone(),
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+    let oci = OciClient::new(client, Duration::from_secs(5));
+
+    // 1. relwatch upgrade --dry-run infers `uv tool upgrade ruff` for probe = "local" without upgrade_cmd
+    let local_ruff = TargetConfig {
+        name: "ruff".to_string(),
+        aliases: vec![],
+        group: Some("tools".to_string()),
+        repo: Some("astral-sh/ruff".to_string()),
+        image: None,
+        upstream: UpstreamKind::Release,
+        tag_prefix: None,
+        probe_spec: ProbeSpec {
+            probe: ProbeKind::Local,
+            bin: Some("ruff".to_string()),
+            args: None,
+            host: None,
+            user: None,
+            node: None,
+            vmid: None,
+            cmd: None,
+            url: None,
+            regex: None,
+            json_pointer: None,
+        },
+        timeout_secs: None,
+        upgrade_cmd: None,
+        fallback_probe: None,
+    };
+
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let mut upg_dry_out = Vec::new();
+    execute_upgrade_with_io(
+        std::slice::from_ref(&local_ruff),
+        UpgradeOptions {
+            targets: &[],
+            group: None,
+            node: None,
+            concurrency: 2,
+            dry_run: true,
+            yes: false,
+            verify: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &oci,
+        &mut empty_in,
+        false,
+        &mut upg_dry_out,
+    )
+    .await
+    .unwrap();
+    let upg_dry_text = String::from_utf8(upg_dry_out).unwrap();
+    assert!(upg_dry_text.contains("[dry-run] ruff (0.9.0 -> v0.10.0): uv tool upgrade ruff"));
+
+    // 2. notify --discover-local --upgrade --dry-run --mark-read previews without marking read
+    let mut notify_dry_out = Vec::new();
+    execute_notify_with_io(
+        &[],
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: true,
+            mark_read_all: false,
+            discover_local: true,
+            upgrade: true,
+            dry_run: true,
+            yes: false,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
+            concurrency: 2,
+            output: OutputFormat::Table,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &mut empty_in,
+        false,
+        &mut notify_dry_out,
+    )
+    .await
+    .unwrap();
+    let notify_dry_text = String::from_utf8(notify_dry_out).unwrap();
+    assert!(notify_dry_text.contains("[dry-run] ruff (0.9.0 -> 0.10.0): uv tool upgrade ruff"));
+
+    // 3. notify --upgrade -y --mark-read marks read ONLY on upgrade success
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("pass.flag");
+    let mut pass_target = http_target(
+        "pass-app",
+        "acme/pass-app",
+        format!("{}/probe-1", server.uri()),
+        UpstreamKind::Release,
+    );
+    #[cfg(unix)]
+    {
+        pass_target.upgrade_cmd = Some(format!("touch \"{}\"", flag.display()));
+    }
+    #[cfg(windows)]
+    {
+        pass_target.upgrade_cmd = Some(format!("type nul > \"{}\"", flag.display()));
+    }
+
+    let mut fail_target = http_target(
+        "fail-app",
+        "acme/fail-app",
+        format!("{}/probe-1", server.uri()),
+        UpstreamKind::Release,
+    );
+    fail_target.upgrade_cmd = Some("exit 1".to_string());
+
+    let mut notify_run_out = Vec::new();
+    let run_res = execute_notify_with_io(
+        &[pass_target, fail_target],
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: true,
+            mark_read_all: false,
+            discover_local: false,
+            upgrade: true,
+            dry_run: false,
+            yes: true,
+            compose_scan_paths: &[],
+            compose_ignore_images: &[],
+            compose_ignore_paths: &[],
+            concurrency: 2,
+            output: OutputFormat::Table,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &mut empty_in,
+        false,
+        &mut notify_run_out,
+    )
+    .await;
+    assert!(run_res.is_err());
+    assert!(flag.exists());
+    let notify_run_text = String::from_utf8(notify_run_out).unwrap();
+    assert!(notify_run_text.contains("Upgraded pass-app."));
+    assert!(notify_run_text.contains("Failed to upgrade fail-app:"));
+    assert!(notify_run_text.contains("Upgraded 1, skipped 0, failed 1."));
+}
+
+#[tokio::test]
+async fn compose_dotenv_interpolation_and_skip_local_build_in_execute_compose() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/api/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tags": ["1.2.3", "1.3.0"]
+        })))
+        .mount(&server)
+        .await;
+    // Ensure no lookup is issued for local build service
+    Mock::given(method("GET"))
+        .and(path("/v2/library/my-local-svc/tags/list"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "API_TAG=1.2.3\n").unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        r#"
+services:
+  api:
+    image: acme/api:${API_TAG:-1.0.0}
+  local_only:
+    build: .
+    image: my-local-svc:latest
+"#,
+    )
+    .unwrap();
+
+    let oci = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("registry-1.docker.io", server.uri());
+
+    let mut out = Vec::new();
+    let res = execute_compose(
+        ComposeOptions {
+            paths: &[dir.path().to_path_buf()],
+            ignore_floating: false,
+            concurrency: 2,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: true,
+            fail_on_error: true,
+            include_prereleases: false,
+            ignore_images: &[],
+            ignore_paths: &[],
+        },
+        &oci,
+        &mut out,
+    )
+    .await;
+    assert!(matches!(res, Err(RelwatchError::OutdatedFound)));
+    let rows: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["service"], "api");
+    assert_eq!(arr[0]["current"], "1.2.3");
+    assert_eq!(arr[0]["upstream"], "1.3.0");
+    assert_eq!(arr[0]["status"], "outdated");
+}
+
+#[tokio::test]
+async fn notify_auto_maps_compose_ghcr_images_without_duplicating_targets() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/notifications"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "n-hp",
+                "reason": "release",
+                "subject": { "title": "v1.2.0", "type": "Release" },
+                "repository": { "full_name": "gethomepage/homepage" }
+            },
+            {
+                "id": "n-alp",
+                "reason": "release",
+                "subject": { "title": "v1.2.0", "type": "Release" },
+                "repository": { "full_name": "acme/web" }
+            },
+            {
+                "id": "n-dup",
+                "reason": "release",
+                "subject": { "title": "v2.0.0", "type": "Release" },
+                "repository": { "full_name": "acme/dup" }
+            },
+            {
+                "id": "n-cfg",
+                "reason": "release",
+                "subject": { "title": "v3.0.0", "type": "Release" },
+                "repository": { "full_name": "acme/explicit" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/probe-explicit"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("2.5.0"))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stack_a = dir.path().join("stack-a");
+    let stack_b = dir.path().join("stack-b");
+    std::fs::create_dir_all(&stack_a).unwrap();
+    std::fs::create_dir_all(&stack_b).unwrap();
+    std::fs::write(
+        stack_a.join("compose.yaml"),
+        r#"
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:v1.1.0
+  web:
+    image: ghcr.io/acme/web:1.2.0-alpine
+  app:
+    image: ghcr.io/acme/dup:1.0.0
+  explicit_svc:
+    image: ghcr.io/acme/explicit:2.0.0
+  ignored_svc:
+    image: ghcr.io/acme/ignored:1.0.0
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        stack_b.join("compose.yaml"),
+        r#"
+services:
+  app:
+    image: ghcr.io/acme/dup:latest
+"#,
+    )
+    .unwrap();
+
+    let explicit_target = http_target(
+        "explicit-target",
+        "acme/explicit",
+        format!("{}/probe-explicit", server.uri()),
+        UpstreamKind::Release,
+    );
+
+    let client = no_proxy_client();
+    let ctx = ProbeContext::new(Duration::from_secs(5), PveExecMode::SshPct, client.clone());
+    let gh = GitHubClient::with_base(
+        server.uri(),
+        client,
+        Some("tok".into()),
+        Duration::from_secs(5),
+    );
+
+    let mut out = Vec::new();
+    execute_notify(
+        &[explicit_target],
+        NotifyOptions {
+            all: false,
+            group: None,
+            mark_read: false,
+            mark_read_all: false,
+            discover_local: false,
+            upgrade: false,
+            dry_run: false,
+            yes: false,
+            compose_scan_paths: &[dir.path().to_path_buf()],
+            compose_ignore_images: &["ghcr.io/acme/ignored:*".to_string()],
+            compose_ignore_paths: &[],
+            concurrency: 4,
+            output: OutputFormat::Json,
+            outdated_only: false,
+            fail_on_outdated: false,
+            fail_on_error: false,
+            include_prereleases: false,
+        },
+        &ctx,
+        &gh,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    let rows: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 5, "unexpected rows: {rows}");
+
+    let find = |name: &str| arr.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(find("homepage")["installed"], "v1.1.0");
+    assert_eq!(find("homepage")["notified"], "1.2.0");
+    assert_eq!(find("homepage")["status"], "outdated");
+
+    assert_eq!(find("web")["installed"], "1.2.0-alpine");
+    assert_eq!(find("web")["notified"], "1.2.0");
+    assert_eq!(find("web")["status"], "up-to-date");
+
+    assert_eq!(find("stack-a/app")["status"], "outdated");
+    assert_eq!(find("stack-b/app")["status"], "floating");
+
+    // Configured [[targets]] entry takes precedence without duplicate compose row
+    assert_eq!(find("explicit-target")["installed"], "2.5.0");
+    assert!(arr.iter().all(|r| r["name"] != "explicit_svc"));
+    assert!(arr.iter().all(|r| r["name"] != "ignored_svc"));
 }

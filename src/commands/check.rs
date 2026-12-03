@@ -6,11 +6,11 @@ use futures::future::join_all;
 use tokio::sync::Semaphore;
 
 use crate::cli::OutputFormat;
-use crate::config::{TargetConfig, UpstreamKind};
+use crate::config::{render_upgrade_cmd_runtime, TargetConfig, UpstreamKind};
 use crate::error::{RelwatchError, Result};
 use crate::output::{render_check_rows, CheckRow, RowStatus};
 use crate::probe::compose::{extract_tag_flavor, parse_image_ref};
-use crate::probe::{probe_target, ProbeContext};
+use crate::probe::{probe_target, InstalledVersion, ProbeContext};
 use crate::upstream::github::GitHubClient;
 use crate::upstream::oci::OciClient;
 use crate::upstream::{Upstream, UpstreamCache, UpstreamKey};
@@ -28,7 +28,14 @@ pub struct CheckOptions<'a> {
     pub include_prereleases: bool,
 }
 
-/// Evaluate configured targets concurrently and return paired `(target, CheckRow)` results.
+/// Result of evaluating a single configured target.
+pub(crate) struct EvaluatedTarget<'a> {
+    pub target: &'a TargetConfig,
+    pub row: CheckRow,
+    pub installed_meta: Option<InstalledVersion>,
+}
+
+/// Evaluate configured targets concurrently and return `EvaluatedTarget` results.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_targets<'a>(
     all_targets: &'a [TargetConfig],
@@ -40,7 +47,7 @@ pub(crate) async fn evaluate_targets<'a>(
     probe_ctx: &ProbeContext,
     github: &GitHubClient,
     oci: &OciClient,
-) -> Vec<(&'a TargetConfig, CheckRow)> {
+) -> Vec<EvaluatedTarget<'a>> {
     let selected: Vec<&TargetConfig> = all_targets
         .iter()
         .filter(|t| {
@@ -73,9 +80,9 @@ pub(crate) async fn evaluate_targets<'a>(
                 .await
                 .map_err(|e| format!("semaphore closed: {e}"));
             if let Err(err) = _permit {
-                return (
+                return EvaluatedTarget {
                     target,
-                    CheckRow {
+                    row: CheckRow {
                         name: target.name.clone(),
                         group: target.group.clone().unwrap_or_default(),
                         node: target.probe_spec.node.clone(),
@@ -86,7 +93,8 @@ pub(crate) async fn evaluate_targets<'a>(
                         status: RowStatus::Error,
                         notes: err,
                     },
-                );
+                    installed_meta: None,
+                };
             }
 
             let target_ctx = target
@@ -97,12 +105,20 @@ pub(crate) async fn evaluate_targets<'a>(
                 lookup_target_upstream(target, include_prereleases, &cache, github, oci);
             let (probe_res, upstream_res) = tokio::join!(probe_fut, upstream_fut);
 
-            let row = build_check_row(
+            let (installed_res, installed_meta) = match probe_res {
+                Ok(v) => {
+                    let ver = v.version.clone();
+                    (Ok(ver), Some(v))
+                }
+                Err(e) => (Err(e), None),
+            };
+
+            let row = build_check_row(target, installed_res, upstream_res.map(|u| u.version));
+            EvaluatedTarget {
                 target,
-                probe_res.map(|v| v.version),
-                upstream_res.map(|u| u.version),
-            );
-            (target, row)
+                row,
+                installed_meta,
+            }
         }
     });
 
@@ -131,7 +147,7 @@ pub async fn execute_check(
     )
     .await
     .into_iter()
-    .map(|(_, row)| row)
+    .map(|et| et.row)
     .collect();
     let has_errors = all_rows.iter().any(|r| r.status == RowStatus::Error);
     let has_outdated = all_rows
@@ -255,7 +271,23 @@ fn build_check_row(
             );
             let status = RowStatus::from(cmp);
             let notes = if status == RowStatus::Outdated {
-                target.upgrade_cmd.clone().unwrap_or_default()
+                target
+                    .upgrade_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|tmpl| {
+                        match render_upgrade_cmd_runtime(
+                            tmpl,
+                            &installed,
+                            &upstream,
+                            target.tag_prefix.as_deref(),
+                        ) {
+                            Ok(cmd) => cmd,
+                            Err(err) => format!("unsafe upgrade_cmd: {err}"),
+                        }
+                    })
+                    .unwrap_or_default()
             } else {
                 String::new()
             };

@@ -57,6 +57,17 @@ impl ProbeContext {
         }
     }
 
+    /// Return a clone with a fresh per-run `uv tool list` cache (for post-upgrade verification).
+    pub fn with_fresh_cache(&self) -> Self {
+        Self {
+            timeout: self.timeout,
+            pve_exec: self.pve_exec,
+            http_client: self.http_client.clone(),
+            uv_tool_cache: Arc::new(OnceCell::new()),
+            path_override: self.path_override.clone(),
+        }
+    }
+
     /// Pre-populate the cached `uv tool list` entries (for deterministic testing).
     pub fn with_uv_tools(self, entries: Vec<local::UvToolEntry>) -> Self {
         let cell = OnceCell::new();

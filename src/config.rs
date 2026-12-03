@@ -99,9 +99,11 @@ pub struct GroupConfig {
     pub upstream: Option<UpstreamKind>,
 }
 
-/// Docker Compose scanning ignore configuration `[compose]` in `.relwatch.toml`.
+/// Docker Compose scanning configuration `[compose]` in `.relwatch.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposeConfig {
+    #[serde(default)]
+    pub scan_paths: Vec<String>,
     #[serde(default)]
     pub ignore_images: Vec<String>,
     #[serde(default)]
@@ -226,6 +228,43 @@ pub fn render_upgrade_cmd_template(template: &str, target: &TargetConfig) -> Str
         .replace("{node}", node)
         .replace("{vmid}", &vmid)
         .replace("{repo}", repo)
+}
+
+fn is_safe_version_token(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && val.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'/' | b':' | b'@')
+        })
+}
+
+/// Interpolate runtime `{version}`, `{tag}`, and `{installed}` placeholders in `upgrade_cmd`.
+pub fn render_upgrade_cmd_runtime(
+    template: &str,
+    installed: &str,
+    raw_tag: &str,
+    tag_prefix: Option<&str>,
+) -> std::result::Result<String, String> {
+    let tag = raw_tag.trim();
+    let version = crate::version::normalize_version(raw_tag, tag_prefix);
+    let installed_trimmed = installed.trim();
+
+    for (placeholder, value) in [
+        ("{version}", version.as_str()),
+        ("{tag}", tag),
+        ("{installed}", installed_trimmed),
+    ] {
+        if template.contains(placeholder) && !is_safe_version_token(value) {
+            return Err(format!(
+                "unsafe characters in {placeholder} value '{value}'"
+            ));
+        }
+    }
+
+    Ok(template
+        .replace("{version}", &version)
+        .replace("{tag}", tag)
+        .replace("{installed}", installed_trimmed))
 }
 
 /// Resolved runtime configuration with layered precedence applied.
@@ -406,6 +445,11 @@ fn finalize_resolved(
 }
 
 fn merge_compose(base: &mut ComposeConfig, overlay: ComposeConfig) {
+    for scan_path in overlay.scan_paths {
+        if !base.scan_paths.contains(&scan_path) {
+            base.scan_paths.push(scan_path);
+        }
+    }
     for img in overlay.ignore_images {
         if !base.ignore_images.contains(&img) {
             base.ignore_images.push(img);
@@ -566,6 +610,14 @@ pub fn validate_raw_config(raw: &RawConfig, path: &Path) -> Result<()> {
         if group.timeout_secs == Some(0) {
             return Err(RelwatchError::Config(format!(
                 "'{}': groups.{group_name}.timeout_secs must be greater than 0",
+                path.display()
+            )));
+        }
+    }
+    for sp in &raw.compose.scan_paths {
+        if sp.trim().is_empty() {
+            return Err(RelwatchError::Config(format!(
+                "'{}': compose.scan_paths entries cannot be empty",
                 path.display()
             )));
         }
@@ -1172,5 +1224,98 @@ cmd = []
                 "{name}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_upgrade_cmd_placeholders_and_safety_validation() {
+        let rendered = render_upgrade_cmd_runtime(
+            "uv run scripts/lxc_update.py app --from {installed} --to {version} --tag {tag}",
+            "1.2.3",
+            "v1.4.0-rc1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "uv run scripts/lxc_update.py app --from 1.2.3 --to 1.4.0-rc1 --tag v1.4.0-rc1"
+        );
+
+        let with_prefix = render_upgrade_cmd_runtime(
+            "tool update --ver {version} --raw {tag}",
+            "0.9.0",
+            "app-v1.0.0",
+            Some("app-"),
+        )
+        .unwrap();
+        assert_eq!(with_prefix, "tool update --ver 1.0.0 --raw app-v1.0.0");
+
+        let passthrough =
+            render_upgrade_cmd_runtime("brew upgrade ripgrep", "1.0.0", "bad;rm -rf /", None)
+                .unwrap();
+        assert_eq!(passthrough, "brew upgrade ripgrep");
+
+        for unsafe_tag in [
+            "v1.0.0;rm -rf /",
+            "v1.0.0$(whoami)",
+            "v1.0.0`id`",
+            "v1.0.0\" && echo pwn",
+            "v1.0.0 | cat",
+            "v1.0.0\necho hi",
+            "v1.0.0 %PATH%",
+            "-oProxyCommand=evil",
+            "   ",
+        ] {
+            assert!(
+                render_upgrade_cmd_runtime("update {tag}", "1.0.0", unsafe_tag, None).is_err(),
+                "expected rejection for '{unsafe_tag}'"
+            );
+            assert!(
+                render_upgrade_cmd_runtime("update {version}", "1.0.0", unsafe_tag, None).is_err(),
+                "expected rejection for '{unsafe_tag}'"
+            );
+        }
+        assert!(
+            render_upgrade_cmd_runtime("update {installed}", "1.0.0;id", "1.1.0", None).is_err()
+        );
+    }
+
+    #[test]
+    fn compose_scan_paths_merge_and_validate() {
+        let dir = tempdir().unwrap();
+        let global_path = dir.path().join("global.toml");
+        let local_path = dir.path().join("local.toml");
+
+        std::fs::write(
+            &global_path,
+            r#"
+[compose]
+scan_paths = ["stacks/"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &local_path,
+            r#"
+[compose]
+scan_paths = ["stacks/", "docker/"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["relwatch", "notify"]).unwrap();
+        let resolved =
+            resolve_config_from_paths(&cli, None, Some(&local_path), Some(&global_path)).unwrap();
+        assert_eq!(resolved.compose.scan_paths, vec!["stacks/", "docker/"]);
+
+        let bad_scan = dir.path().join("bad_scan.toml");
+        std::fs::write(
+            &bad_scan,
+            r#"
+[compose]
+scan_paths = ["  "]
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&bad_scan).is_err());
     }
 }

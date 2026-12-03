@@ -1,14 +1,17 @@
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::commands::check::evaluate_targets;
-use crate::config::{TargetConfig, UpstreamKind};
+use crate::config::{render_upgrade_cmd_runtime, ProbeKind, TargetConfig, UpstreamKind};
 use crate::error::{RelwatchError, Result};
 use crate::output::{shorten_commit_sha, CheckRow, RowStatus};
-use crate::probe::ProbeContext;
+use crate::probe::local::infer_upgrade_cmd;
+use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::GitHubClient;
 use crate::upstream::oci::OciClient;
+use crate::version::{compare_versions, VersionStatus};
 
 /// Options controlling `relwatch upgrade`.
 pub struct UpgradeOptions<'a> {
@@ -18,9 +21,59 @@ pub struct UpgradeOptions<'a> {
     pub concurrency: usize,
     pub dry_run: bool,
     pub yes: bool,
+    pub verify: bool,
     pub fail_on_outdated: bool,
     pub fail_on_error: bool,
     pub include_prereleases: bool,
+}
+
+/// Resolve an explicit `upgrade_cmd` or infer one for `probe = "local"` targets.
+pub(crate) async fn resolve_target_upgrade_cmd(
+    target: &TargetConfig,
+    bin_path: Option<&str>,
+    installed_source: Option<&str>,
+    probe_ctx: &ProbeContext,
+) -> Option<String> {
+    if let Some(explicit) = target
+        .upgrade_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    if target.probe_spec.probe != ProbeKind::Local {
+        return None;
+    }
+    let bin = target
+        .probe_spec
+        .bin
+        .as_deref()
+        .unwrap_or(target.name.as_str());
+    let resolved_bin_path = bin_path.map(ToString::to_string).or_else(|| {
+        probe_ctx
+            .resolve_binary(bin)
+            .map(|p| p.display().to_string())
+    });
+    if installed_source != Some("uv-tool") {
+        if let Some(cmd) = infer_upgrade_cmd(
+            &target.name,
+            bin,
+            resolved_bin_path.as_deref(),
+            installed_source,
+            &[],
+        ) {
+            return Some(cmd);
+        }
+    }
+    let uv_tools = probe_ctx.uv_tools().await;
+    infer_upgrade_cmd(
+        &target.name,
+        bin,
+        resolved_bin_path.as_deref(),
+        installed_source,
+        uv_tools,
+    )
 }
 
 /// Execute `relwatch upgrade` using process stdin for interactive confirmation prompts.
@@ -78,24 +131,41 @@ pub async fn execute_upgrade_with_io(
     }
 
     let mut has_errors = false;
+    let mut failed = 0usize;
     let mut skipped_no_cmd: Vec<(&TargetConfig, CheckRow)> = Vec::new();
     let mut actionable: Vec<(&TargetConfig, CheckRow, String)> = Vec::new();
 
-    for (target, row) in evaluated {
+    for et in evaluated {
+        let target = et.target;
+        let row = et.row;
         match row.status {
             RowStatus::Error => {
                 has_errors = true;
                 writeln!(out, "Error checking {}: {}", row.name, row.notes)?;
             }
             RowStatus::Outdated => {
-                let cmd = target
-                    .upgrade_cmd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                match cmd {
-                    Some(cmd) => actionable.push((target, row, cmd)),
+                let bin_path = et
+                    .installed_meta
+                    .as_ref()
+                    .and_then(|m| m.bin_path.as_deref());
+                let source = et.installed_meta.as_ref().map(|m| m.source.as_str());
+                match resolve_target_upgrade_cmd(target, bin_path, source, probe_ctx).await {
+                    Some(raw_cmd) => match render_upgrade_cmd_runtime(
+                        &raw_cmd,
+                        &row.installed,
+                        &row.upstream,
+                        target.tag_prefix.as_deref(),
+                    ) {
+                        Ok(cmd) => actionable.push((target, row, cmd)),
+                        Err(reason) => {
+                            writeln!(
+                                out,
+                                "Failed to prepare upgrade command for {}: {reason}",
+                                row.name
+                            )?;
+                            failed += 1;
+                        }
+                    },
                     None => skipped_no_cmd.push((target, row)),
                 }
             }
@@ -113,14 +183,14 @@ pub async fn execute_upgrade_with_io(
     }
 
     if actionable.is_empty() {
-        if skipped_no_cmd.is_empty() {
+        if skipped_no_cmd.is_empty() && failed == 0 {
             if has_errors {
                 writeln!(out, "No outdated targets found.")?;
             } else {
                 writeln!(out, "All checked targets are up to date.")?;
             }
         }
-        return finalize_exit_status(has_errors, !skipped_no_cmd.is_empty(), 0, &opts);
+        return finalize_exit_status(has_errors, !skipped_no_cmd.is_empty(), failed, &opts);
     }
 
     if opts.dry_run {
@@ -128,7 +198,7 @@ pub async fn execute_upgrade_with_io(
             let (inst, up) = display_versions(row);
             writeln!(out, "[dry-run] {} ({inst} -> {up}): {cmd}", row.name)?;
         }
-        return finalize_exit_status(has_errors, true, 0, &opts);
+        return finalize_exit_status(has_errors, true, failed, &opts);
     }
 
     if !opts.yes && !is_interactive {
@@ -139,9 +209,8 @@ pub async fn execute_upgrade_with_io(
 
     let mut upgraded = 0usize;
     let mut skipped_prompt = 0usize;
-    let mut failed = 0usize;
 
-    for (_, row, cmd) in actionable {
+    for (target, row, cmd) in actionable {
         let (inst, up) = display_versions(&row);
         writeln!(out, "Upgrade {} ({inst} -> {up})", row.name)?;
         writeln!(out, "  cmd: {cmd}")?;
@@ -161,8 +230,55 @@ pub async fn execute_upgrade_with_io(
 
         match run_upgrade_shell_command(&cmd).await {
             Ok(()) => {
-                writeln!(out, "Upgraded {}.", row.name)?;
-                upgraded += 1;
+                if !opts.verify {
+                    writeln!(out, "Upgraded {}.", row.name)?;
+                    upgraded += 1;
+                } else {
+                    let verify_ctx = probe_ctx.with_fresh_cache();
+                    let target_ctx = target
+                        .timeout_secs
+                        .map(|s| verify_ctx.with_timeout(Duration::from_secs(s)));
+                    match probe_target(target, target_ctx.as_ref().unwrap_or(&verify_ctx)).await {
+                        Ok(after) => {
+                            let after_disp = if row.upstream_kind == UpstreamKind::Commit {
+                                shorten_commit_sha(&after.version)
+                            } else {
+                                after.version.as_str()
+                            };
+                            match compare_versions(
+                                &after.version,
+                                &row.upstream,
+                                target.upstream,
+                                target.tag_prefix.as_deref(),
+                            ) {
+                                VersionStatus::UpToDate | VersionStatus::Ahead => {
+                                    writeln!(
+                                        out,
+                                        "Verified {} ({inst} -> {after_disp}).",
+                                        row.name
+                                    )?;
+                                    upgraded += 1;
+                                }
+                                VersionStatus::Outdated | VersionStatus::Unknown => {
+                                    writeln!(
+                                        out,
+                                        "Verification failed for {}: installed {after_disp}, expected {up}.",
+                                        row.name
+                                    )?;
+                                    failed += 1;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            writeln!(
+                                out,
+                                "Verification failed for {}: re-probe error: {err}",
+                                row.name
+                            )?;
+                            failed += 1;
+                        }
+                    }
+                }
             }
             Err(reason) => {
                 writeln!(out, "Failed to upgrade {}: {reason}", row.name)?;
@@ -216,7 +332,7 @@ fn format_windows_cmd_arg(cmd: &str) -> String {
     format!("\"{cmd}\"")
 }
 
-async fn run_upgrade_shell_command(cmd: &str) -> std::result::Result<(), String> {
+pub(crate) async fn run_upgrade_shell_command(cmd: &str) -> std::result::Result<(), String> {
     #[cfg(unix)]
     let mut command = {
         let mut c = Command::new("sh");

@@ -111,6 +111,10 @@ pub enum Commands {
         /// Skip interactive confirmation prompts before executing upgrade commands
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
+
+        /// Re-probe upgraded targets and verify installed version matches upstream
+        #[arg(long, default_value_t = false)]
+        verify: bool,
     },
 
     /// Fetch GitHub release notifications and compare against installed targets
@@ -134,6 +138,22 @@ pub enum Commands {
         /// Discover and compare locally installed tools on $PATH or `uv tool list` matching release notifications
         #[arg(long, default_value_t = false)]
         discover_local: bool,
+
+        /// Execute upgrade commands for outdated matched targets
+        #[arg(long, default_value_t = false)]
+        upgrade: bool,
+
+        /// Print upgrade commands that would run without executing them (requires --upgrade)
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Skip interactive confirmation prompts before executing upgrade commands
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
+
+        /// Additional Docker Compose paths to scan for matching GHCR release notifications
+        #[arg(long = "scan-compose")]
+        scan_compose: Vec<PathBuf>,
     },
 
     /// Scan Docker Compose files for floating tags and check upstream OCI tags
@@ -258,12 +278,25 @@ mod tests {
                 mark_read: true,
                 mark_read_all: false,
                 discover_local: false,
-            } if g == "apps"
+                upgrade: false,
+                dry_run: false,
+                yes: false,
+                ref scan_compose,
+            } if g == "apps" && scan_compose.is_empty()
         ));
 
-        let notify_all =
-            Cli::try_parse_from(["relwatch", "notify", "--mark-read-all", "--discover-local"])
-                .unwrap();
+        let notify_all = Cli::try_parse_from([
+            "relwatch",
+            "notify",
+            "--mark-read-all",
+            "--discover-local",
+            "--upgrade",
+            "--dry-run",
+            "-y",
+            "--scan-compose",
+            "docker/",
+        ])
+        .unwrap();
         assert!(matches!(
             notify_all.command,
             Commands::Notify {
@@ -272,7 +305,11 @@ mod tests {
                 mark_read: false,
                 mark_read_all: true,
                 discover_local: true,
-            }
+                upgrade: true,
+                dry_run: true,
+                yes: true,
+                ref scan_compose,
+            } if scan_compose == &[PathBuf::from("docker/")]
         ));
 
         let compose =
@@ -347,6 +384,7 @@ mod tests {
             "pve04",
             "--dry-run",
             "-y",
+            "--verify",
         ])
         .unwrap();
 
@@ -358,6 +396,7 @@ mod tests {
                 node: Some(ref n),
                 dry_run: true,
                 yes: true,
+                verify: true,
             } if targets == &["foo".to_string()] && g == "apps" && n == "pve04"
         ));
     }
