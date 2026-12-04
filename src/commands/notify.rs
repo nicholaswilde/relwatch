@@ -43,7 +43,7 @@ pub struct NotifyOptions<'a> {
 }
 
 enum NotifyEntryTarget {
-    Configured(TargetConfig),
+    Configured(Box<TargetConfig>),
     Compose { name: String, image: ComposeImage },
 }
 
@@ -196,7 +196,7 @@ pub async fn execute_notify_with_io(
     let mut targets_by_repo: HashMap<String, Vec<usize>> = HashMap::new();
     for target in all_targets {
         let idx = effective_targets.len();
-        effective_targets.push(NotifyEntryTarget::Configured(target.clone()));
+        effective_targets.push(NotifyEntryTarget::Configured(Box::new(target.clone())));
         if let Some(ref repo) = target.repo {
             let repo_key = repo.to_ascii_lowercase();
             all_configured_repos.insert(repo_key.clone());
@@ -278,7 +278,7 @@ pub async fn execute_notify_with_io(
 
             if let Some(bin_name) = matched_bin {
                 let idx = effective_targets.len();
-                effective_targets.push(NotifyEntryTarget::Configured(TargetConfig {
+                effective_targets.push(NotifyEntryTarget::Configured(Box::new(TargetConfig {
                     name: bin_name.clone(),
                     aliases: Vec::new(),
                     group: Some("local".to_string()),
@@ -302,7 +302,7 @@ pub async fn execute_notify_with_io(
                     timeout_secs: None,
                     upgrade_cmd: None,
                     fallback_probe: None,
-                }));
+                })));
                 targets_by_repo.entry(repo_key).or_default().push(idx);
             }
         }
