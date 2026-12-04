@@ -7,7 +7,7 @@ use crate::commands::check::evaluate_targets;
 use crate::config::{render_upgrade_cmd_runtime, ProbeKind, TargetConfig, UpstreamKind};
 use crate::error::{RelwatchError, Result};
 use crate::output::{shorten_commit_sha, CheckRow, RowStatus};
-use crate::probe::local::infer_upgrade_cmd;
+use crate::probe::local::{infer_system_package_upgrade_cmd, infer_upgrade_cmd};
 use crate::probe::{probe_target, ProbeContext};
 use crate::upstream::github::GitHubClient;
 use crate::upstream::oci::OciClient;
@@ -55,6 +55,14 @@ pub(crate) async fn resolve_target_upgrade_cmd(
             .resolve_binary(bin)
             .map(|p| p.display().to_string())
     });
+    let resolve_cargo_binstall = |cmd: String| -> String {
+        if let Some(pkg) = cmd.strip_prefix("cargo install ") {
+            if probe_ctx.resolve_binary("cargo-binstall").is_some() {
+                return format!("cargo binstall -y {pkg}");
+            }
+        }
+        cmd
+    };
     if installed_source != Some("uv-tool") {
         if let Some(cmd) = infer_upgrade_cmd(
             &target.name,
@@ -63,17 +71,23 @@ pub(crate) async fn resolve_target_upgrade_cmd(
             installed_source,
             &[],
         ) {
-            return Some(cmd);
+            return Some(resolve_cargo_binstall(cmd));
         }
     }
     let uv_tools = probe_ctx.uv_tools().await;
-    infer_upgrade_cmd(
+    if let Some(cmd) = infer_upgrade_cmd(
         &target.name,
         bin,
         resolved_bin_path.as_deref(),
         installed_source,
         uv_tools,
-    )
+    ) {
+        return Some(resolve_cargo_binstall(cmd));
+    }
+    if let Some(ref p) = resolved_bin_path {
+        return infer_system_package_upgrade_cmd(p, probe_ctx).await;
+    }
+    None
 }
 
 /// Execute `relwatch upgrade` using process stdin for interactive confirmation prompts.

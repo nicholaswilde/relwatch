@@ -12,6 +12,7 @@ use crate::error::{RelwatchError, Result};
 pub const PROJECT_CONFIG_FILENAME: &str = ".relwatch.toml";
 pub const DEFAULT_CONCURRENCY: usize = 8;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 
 /// Proxmox LXC execution method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -85,6 +86,7 @@ pub struct DefaultsConfig {
     pub concurrency: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub pve_exec: Option<PveExecMode>,
+    pub cache_ttl_secs: Option<u64>,
 }
 
 /// Group-level defaults block `[groups.<name>]` in `.relwatch.toml`.
@@ -120,6 +122,8 @@ pub struct ProbeSpec {
     pub user: Option<String>,
     pub node: Option<String>,
     pub vmid: Option<u32>,
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub cmd: Option<Vec<String>>,
     pub url: Option<String>,
     pub regex: Option<String>,
@@ -174,6 +178,7 @@ struct FileProbeSpec {
     user: Option<String>,
     node: Option<String>,
     vmid: Option<u32>,
+    hostname: Option<String>,
     cmd: Option<Vec<String>>,
     url: Option<String>,
     regex: Option<String>,
@@ -274,9 +279,21 @@ pub struct ResolvedConfig {
     pub concurrency: usize,
     pub timeout_secs: u64,
     pub pve_exec: PveExecMode,
+    pub cache_ttl_secs: u64,
     pub compose: ComposeConfig,
     pub targets: Vec<TargetConfig>,
     pub loaded_paths: Vec<PathBuf>,
+}
+
+/// Return the default XDG user cache directory (`~/.cache/relwatch`).
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("relwatch"));
+        }
+    }
+    ProjectDirs::from("", "", "relwatch").map(|dirs| dirs.cache_dir().to_path_buf())
 }
 
 /// Return the default user-global configuration path (`~/.config/relwatch/config.toml`).
@@ -421,6 +438,13 @@ fn finalize_resolved(
         .or(defaults.timeout_secs)
         .unwrap_or(DEFAULT_TIMEOUT_SECS);
     let pve_exec = defaults.pve_exec.unwrap_or_default();
+    let cache_ttl_secs = if cli.no_cache {
+        0
+    } else {
+        cli.cache_ttl
+            .or(defaults.cache_ttl_secs)
+            .unwrap_or(DEFAULT_CACHE_TTL_SECS)
+    };
 
     if concurrency == 0 {
         return Err(RelwatchError::Config(
@@ -438,6 +462,7 @@ fn finalize_resolved(
         concurrency,
         timeout_secs,
         pve_exec,
+        cache_ttl_secs,
         compose,
         targets,
         loaded_paths,
@@ -474,6 +499,9 @@ fn merge_defaults(base: &mut DefaultsConfig, overlay: DefaultsConfig) {
     }
     if overlay.pve_exec.is_some() {
         base.pve_exec = overlay.pve_exec;
+    }
+    if overlay.cache_ttl_secs.is_some() {
+        base.cache_ttl_secs = overlay.cache_ttl_secs;
     }
 }
 
@@ -576,6 +604,7 @@ fn materialize_targets(
                     .node
                     .or_else(|| group_cfg.and_then(|g| g.node.clone())),
                 vmid: ft.probe_spec.vmid,
+                hostname: ft.probe_spec.hostname,
                 cmd: ft.probe_spec.cmd,
                 url: ft.probe_spec.url,
                 regex: ft.probe_spec.regex,
@@ -768,11 +797,13 @@ fn validate_probe_spec(
                     path.display()
                 )));
             }
-            if spec.vmid.is_none() {
-                return Err(RelwatchError::Config(format!(
-                    "'{}': target '{target_name}' {label} 'pct' requires 'vmid'",
-                    path.display()
-                )));
+            if let Some(ref hostname) = spec.hostname {
+                if hostname.trim().is_empty() {
+                    return Err(RelwatchError::Config(format!(
+                        "'{}': target '{target_name}' {label} 'pct' has empty 'hostname'",
+                        path.display()
+                    )));
+                }
             }
             if spec.cmd.as_ref().is_none_or(|c| c.is_empty()) {
                 return Err(RelwatchError::Config(format!(
@@ -957,9 +988,9 @@ regex = "[unclosed"
         .unwrap();
         assert!(load_raw_config(&bad_regex).is_err());
 
-        let missing_vmid = dir.path().join("missing_vmid.toml");
+        let omitted_vmid = dir.path().join("omitted_vmid.toml");
         std::fs::write(
-            &missing_vmid,
+            &omitted_vmid,
             r#"
 [[targets]]
 name = "app"
@@ -970,7 +1001,22 @@ cmd = ["cat", "/etc/version"]
 "#,
         )
         .unwrap();
-        assert!(load_raw_config(&missing_vmid).is_err());
+        assert!(load_raw_config(&omitted_vmid).is_ok());
+
+        let missing_node = dir.path().join("missing_node.toml");
+        std::fs::write(
+            &missing_node,
+            r#"
+[[targets]]
+name = "app"
+repo = "owner/repo"
+probe = "pct"
+vmid = 101
+cmd = ["cat", "/etc/version"]
+"#,
+        )
+        .unwrap();
+        assert!(load_raw_config(&missing_node).is_err());
     }
 
     #[test]
@@ -1317,5 +1363,58 @@ scan_paths = ["  "]
         )
         .unwrap();
         assert!(load_raw_config(&bad_scan).is_err());
+    }
+
+    #[test]
+    fn pct_omitted_vmid_and_cache_ttl_config_resolution() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("relwatch.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[defaults]
+cache_ttl_secs = 120
+
+[[targets]]
+name = "traefik"
+repo = "traefik/traefik"
+probe = "pct"
+node = "pve04"
+cmd = ["traefik", "version"]
+
+[[targets]]
+name = "vault"
+repo = "dani-garcia/vaultwarden"
+probe = "pct"
+node = "pve04"
+hostname = "vaultwarden"
+cmd = ["vaultwarden", "--version"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["relwatch", "check"]).unwrap();
+        let resolved = resolve_config_from_paths(&cli, Some(&cfg_path), None, None).unwrap();
+        assert_eq!(resolved.cache_ttl_secs, 120);
+        assert_eq!(resolved.targets.len(), 2);
+        assert_eq!(resolved.targets[0].probe_spec.vmid, None);
+        assert_eq!(resolved.targets[0].probe_spec.hostname, None);
+        assert_eq!(
+            resolved.targets[1].probe_spec.hostname.as_deref(),
+            Some("vaultwarden")
+        );
+
+        let cli_ttl = Cli::try_parse_from(["relwatch", "--cache-ttl", "10m", "check"]).unwrap();
+        let resolved_ttl =
+            resolve_config_from_paths(&cli_ttl, Some(&cfg_path), None, None).unwrap();
+        assert_eq!(resolved_ttl.cache_ttl_secs, 600);
+
+        let cli_no_cache =
+            Cli::try_parse_from(["relwatch", "--cache-ttl", "10m", "--no-cache", "check"]).unwrap();
+        let resolved_no_cache =
+            resolve_config_from_paths(&cli_no_cache, Some(&cfg_path), None, None).unwrap();
+        assert_eq!(resolved_no_cache.cache_ttl_secs, 0);
+
+        assert!(default_cache_dir().is_some());
     }
 }

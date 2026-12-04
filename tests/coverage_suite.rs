@@ -61,6 +61,7 @@ fn sample_probe_spec(probe: ProbeKind) -> ProbeSpec {
         user: None,
         node: None,
         vmid: None,
+        hostname: None,
         cmd: None,
         url: None,
         regex: None,
@@ -305,7 +306,7 @@ fn config_validation_rejects_all_invalid_cases() {
     })
     .is_err());
 
-    // pct missing node / vmid / cmd
+    // pct missing node / cmd or blank hostname (omitted vmid is allowed for dynamic discovery)
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
         targets: vec![sample_target("pct1", ProbeKind::Pct, UpstreamKind::Release)],
@@ -313,11 +314,13 @@ fn config_validation_rejects_all_invalid_cases() {
     })
     .is_err());
 
-    let mut pct_no_vmid = sample_target("pct2", ProbeKind::Pct, UpstreamKind::Release);
-    pct_no_vmid.probe_spec.node = Some("pve01".into());
+    let mut pct_blank_hostname = sample_target("pct2", ProbeKind::Pct, UpstreamKind::Release);
+    pct_blank_hostname.probe_spec.node = Some("pve01".into());
+    pct_blank_hostname.probe_spec.hostname = Some("   ".into());
+    pct_blank_hostname.probe_spec.cmd = Some(vec!["true".into()]);
     assert!(check_invalid(RawConfig {
         defaults: DefaultsConfig::default(),
-        targets: vec![pct_no_vmid],
+        targets: vec![pct_blank_hostname],
         ..Default::default()
     })
     .is_err());
@@ -745,7 +748,8 @@ async fn local_ssh_and_probe_fallback_coverage() {
     };
     let pct_p = PctProbe {
         node: "127.0.0.1".into(),
-        vmid: 999,
+        vmid: Some(999),
+        hostname: None,
         cmd: vec!["true".into()],
         regex: None,
     };

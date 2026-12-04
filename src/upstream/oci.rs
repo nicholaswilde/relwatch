@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, RETRY_AFTER, USER_AGENT, WWW_AUTHENTICATE};
+use reqwest::header::{
+    AUTHORIZATION, ETAG, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT, WWW_AUTHENTICATE,
+};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::timeout;
 
 use crate::probe::compose::{extract_tag_flavor, is_floating_tag};
-use crate::upstream::{parse_next_link, UpstreamRelease};
+use crate::upstream::{parse_next_link, DiskCache, DiskCacheEntry, UpstreamRelease};
 use crate::version::{
     compare_oci_partial_order, compare_version_order, has_non_release_prefix, is_prerelease_tag,
 };
@@ -47,6 +49,17 @@ pub struct OciClient {
     per_registry_concurrency: usize,
     max_retries: usize,
     retry_base_delay: Duration,
+    disk_cache: Option<DiskCache>,
+}
+
+enum OciV2TagsFetch {
+    NotModified {
+        etag: Option<String>,
+    },
+    Tags {
+        tags: Vec<String>,
+        etag: Option<String>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,7 +111,14 @@ impl OciClient {
             per_registry_concurrency: DEFAULT_PER_REGISTRY_CONCURRENCY,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            disk_cache: None,
         }
+    }
+
+    /// Attach a local short-TTL disk cache (with `ETag`/`If-None-Match` support).
+    pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
+        self.disk_cache = Some(cache);
+        self
     }
 
     pub fn with_max_pages(mut self, max_pages: usize) -> Self {
@@ -348,22 +368,76 @@ impl OciClient {
         registry: &str,
         repository: &str,
     ) -> Result<Vec<String>, String> {
+        let active_cache = self.disk_cache.as_ref().filter(|c| c.is_enabled());
+        let cache_key = format!("{}|{repository}", self.base_url(registry));
+        let mut stale_entry: Option<(DiskCacheEntry, Vec<String>)> = None;
+        if let Some(cache) = active_cache {
+            if let Some(entry) = cache.load("oci", &cache_key) {
+                if entry.status == StatusCode::OK.as_u16() {
+                    if let Ok(tags) = serde_json::from_str::<Vec<String>>(&entry.body) {
+                        if entry.is_fresh(cache.ttl()) {
+                            return Ok(tags);
+                        }
+                        if entry.etag.is_some() {
+                            stale_entry = Some((entry, tags));
+                        }
+                    }
+                }
+            }
+        }
+
         let _permit = self
             .registry_semaphore(registry)
             .await
             .acquire_owned()
             .await;
-        match self.fetch_v2_tags(registry, repository).await {
-            Ok(tags) => Ok(tags),
-            Err(v2_err) if registry.eq_ignore_ascii_case("quay.io") => self
-                .fetch_quay_v1_tags(registry, repository)
-                .await
-                .map_err(|v1_err| format!("{v2_err}; Quay v1 fallback failed: {v1_err}")),
+        let if_none_match = stale_entry.as_ref().and_then(|(e, _)| e.etag.as_deref());
+        match self
+            .fetch_v2_tags(registry, repository, if_none_match)
+            .await
+        {
+            Ok(OciV2TagsFetch::NotModified { etag }) => {
+                if let Some((entry, tags)) = stale_entry {
+                    if let Some(cache) = active_cache {
+                        cache.touch("oci", &cache_key, entry, etag);
+                    }
+                    Ok(tags)
+                } else {
+                    Err(format!(
+                        "unexpected OCI 304 Not Modified without cached body for {registry}/{repository}"
+                    ))
+                }
+            }
+            Ok(OciV2TagsFetch::Tags { tags, etag }) => {
+                if let Some(cache) = active_cache {
+                    if let Ok(json) = serde_json::to_string(&tags) {
+                        cache.store("oci", &cache_key, StatusCode::OK.as_u16(), etag, json);
+                    }
+                }
+                Ok(tags)
+            }
+            Err(v2_err) if registry.eq_ignore_ascii_case("quay.io") => {
+                let tags = self
+                    .fetch_quay_v1_tags(registry, repository)
+                    .await
+                    .map_err(|v1_err| format!("{v2_err}; Quay v1 fallback failed: {v1_err}"))?;
+                if let Some(cache) = active_cache {
+                    if let Ok(json) = serde_json::to_string(&tags) {
+                        cache.store("oci", &cache_key, StatusCode::OK.as_u16(), None, json);
+                    }
+                }
+                Ok(tags)
+            }
             Err(err) => Err(err),
         }
     }
 
-    async fn fetch_v2_tags(&self, registry: &str, repository: &str) -> Result<Vec<String>, String> {
+    async fn fetch_v2_tags(
+        &self,
+        registry: &str,
+        repository: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<OciV2TagsFetch, String> {
         let mut url = format!(
             "{}/v2/{repository}/tags/list?n={OCI_PAGE_SIZE}",
             self.base_url(registry)
@@ -374,11 +448,30 @@ impl OciClient {
             .cached_bearer_token(registry, &default_scope)
             .await
             .map(|tok| format!("Bearer {tok}"));
+        let mut first_page_etag: Option<String> = None;
+        let mut page_count = 0usize;
 
-        for _ in 0..self.max_pages {
+        for page_idx in 0..self.max_pages {
+            let page_etag = if page_idx == 0 { if_none_match } else { None };
             let resp = self
-                .get_tags_page(&url, registry, repository, &mut auth_header_val)
+                .get_tags_page(&url, registry, repository, &mut auth_header_val, page_etag)
                 .await?;
+            if page_idx == 0 && resp.status() == StatusCode::NOT_MODIFIED {
+                let etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                return Ok(OciV2TagsFetch::NotModified { etag });
+            }
+            page_count += 1;
+            if page_idx == 0 {
+                first_page_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+            }
             let next_link = parse_next_link(resp.headers(), &url);
             let payload: TagsListResponse = resp.json().await.map_err(|err| {
                 format!("invalid OCI tags JSON for {registry}/{repository}: {err}")
@@ -396,7 +489,15 @@ impl OciClient {
             url = next;
         }
 
-        Ok(all_tags)
+        let cache_etag = if page_count == 1 {
+            first_page_etag
+        } else {
+            None
+        };
+        Ok(OciV2TagsFetch::Tags {
+            tags: all_tags,
+            etag: cache_etag,
+        })
     }
 
     async fn fetch_quay_v1_tags(
@@ -471,6 +572,7 @@ impl OciClient {
         registry: &str,
         repository: &str,
         auth_header_val: &mut Option<String>,
+        if_none_match: Option<&str>,
     ) -> Result<reqwest::Response, String> {
         let timeout_msg = format!("OCI lookup timed out for {registry}/{repository}");
         let err_prefix = format!("OCI request failed for {registry}/{repository}");
@@ -480,6 +582,9 @@ impl OciClient {
                     let mut req = self.client.get(url).header(USER_AGENT, "relwatch/0.1");
                     if let Some(ref val) = auth_header_val {
                         req = req.header(AUTHORIZATION, val.as_str());
+                    }
+                    if let Some(etag) = if_none_match {
+                        req = req.header(IF_NONE_MATCH, etag);
                     }
                     req
                 },
@@ -524,10 +629,15 @@ impl OciClient {
             *auth_header_val = Some(next_auth.clone());
             self.send_with_retry(
                 || {
-                    self.client
+                    let mut req = self
+                        .client
                         .get(url)
                         .header(USER_AGENT, "relwatch/0.1")
-                        .header(AUTHORIZATION, next_auth.as_str())
+                        .header(AUTHORIZATION, next_auth.as_str());
+                    if let Some(etag) = if_none_match {
+                        req = req.header(IF_NONE_MATCH, etag);
+                    }
+                    req
                 },
                 &format!("OCI authenticated lookup timed out for {registry}/{repository}"),
                 "OCI authenticated request failed",
@@ -537,7 +647,7 @@ impl OciClient {
             resp
         };
 
-        if !final_resp.status().is_success() {
+        if !final_resp.status().is_success() && final_resp.status() != StatusCode::NOT_MODIFIED {
             return Err(format!(
                 "OCI HTTP {} for {registry}/{repository}",
                 final_resp.status().as_u16()

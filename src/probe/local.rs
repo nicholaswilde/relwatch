@@ -327,6 +327,22 @@ fn extract_cellar_formula(slash_path: &str) -> Option<&str> {
     None
 }
 
+fn extract_segment_after_pair<'a>(
+    slash_path: &'a str,
+    first: &str,
+    second: &str,
+) -> Option<&'a str> {
+    let mut parts = slash_path.split('/').filter(|s| !s.is_empty());
+    let mut prev = parts.next()?;
+    for seg in parts.by_ref() {
+        if prev.eq_ignore_ascii_case(first) && seg.eq_ignore_ascii_case(second) {
+            return parts.next().filter(|s| !s.is_empty());
+        }
+        prev = seg;
+    }
+    None
+}
+
 fn classify_path_upgrade_cmd(
     path_str: &str,
     name: &str,
@@ -341,19 +357,146 @@ fn classify_path_upgrade_cmd(
     if norm.contains("linuxbrew") || norm.contains("homebrew") || norm.contains("/cellar/") {
         return Some(format!("brew upgrade {name}"));
     }
-    if norm.contains("/.cargo/bin/") {
-        return Some(format!("cargo install {name}"));
+    if let Some(pkg) = extract_segment_after_pair(&slash_path, "pipx", "venvs") {
+        return Some(format!("pipx upgrade {pkg}"));
     }
-    if let Some((_, rest)) = norm.split_once("/uv/tools/") {
-        let pkg = rest
-            .split('/')
-            .next()
-            .filter(|s| !s.is_empty())
+    if let Some(tool) = extract_segment_after_pair(&slash_path, "mise", "installs") {
+        return Some(format!("mise upgrade {tool}"));
+    }
+    if norm.contains("/mise/shims/") {
+        return Some(format!("mise upgrade {name}"));
+    }
+    if norm.contains("/uv/tools/") {
+        let pkg = extract_segment_after_pair(&slash_path, "uv", "tools")
             .map(str::to_string)
             .or_else(|| matching_uv_package(uv_tools, name, bin))
             .unwrap_or_else(|| name.to_string());
         return Some(format!("uv tool upgrade {pkg}"));
     }
+    if (name.eq_ignore_ascii_case("uv") || bin.eq_ignore_ascii_case("uv"))
+        && (norm.contains("/.local/bin/") || norm.contains("/.cargo/bin/"))
+    {
+        return Some("uv self update".to_string());
+    }
+    if norm.contains("/.cargo/bin/") {
+        let has_sibling_binstall = Path::new(path_str).parent().is_some_and(|dir| {
+            is_executable_file(&dir.join("cargo-binstall"))
+                || is_executable_file(&dir.join("cargo-binstall.exe"))
+        });
+        if name.eq_ignore_ascii_case("cargo-binstall")
+            || bin.eq_ignore_ascii_case("cargo-binstall")
+            || has_sibling_binstall
+        {
+            return Some(format!("cargo binstall -y {name}"));
+        }
+        return Some(format!("cargo install {name}"));
+    }
+    None
+}
+
+/// Return `true` when `path_str` points to a standard OS package-managed binary directory.
+pub fn is_system_bin_path(path_str: &str) -> bool {
+    let slash = path_str.replace('\\', "/");
+    ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
+        .iter()
+        .any(|prefix| slash.starts_with(prefix))
+}
+
+/// Parse owning package name from `dpkg -S <path>` stdout.
+pub fn parse_dpkg_owner(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (owners, path_part) = line.split_once(": ")?;
+    if !path_part.trim_start().starts_with('/') {
+        return None;
+    }
+    let first_owner = owners.split(',').next()?.trim();
+    let pkg = first_owner.split(':').next()?.trim();
+    if pkg.is_empty() || pkg.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(pkg.to_string())
+}
+
+/// Parse owning package name from `rpm -qf --qf '%{NAME}\n' <path>` stdout.
+pub fn parse_rpm_owner(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if line.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(line.to_string())
+}
+
+/// Infer an OS package upgrade hint (`apt` / `dnf` / `yum`) for `/usr/bin` binaries via `dpkg -S` or `rpm -qf`.
+pub async fn infer_system_package_upgrade_cmd(
+    bin_path: &str,
+    ctx: &ProbeContext,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    if is_system_bin_path(bin_path) {
+        candidates.push(bin_path.to_string());
+    }
+    if let Ok(canon) = std::fs::canonicalize(bin_path) {
+        let canon_str = canon.to_string_lossy().to_string();
+        if is_system_bin_path(&canon_str) && !candidates.contains(&canon_str) {
+            candidates.push(canon_str);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(dpkg_path) = ctx.resolve_binary("dpkg") {
+        let program = if ctx.has_path_override() {
+            dpkg_path.to_string_lossy().to_string()
+        } else {
+            "dpkg".to_string()
+        };
+        for path in &candidates {
+            if let Ok(out) =
+                run_command_capture(&program, &["-S".into(), path.clone()], ctx.timeout, true).await
+            {
+                if let Some(pkg) = parse_dpkg_owner(&out) {
+                    return Some(format!("sudo apt install --only-upgrade {pkg}"));
+                }
+            }
+        }
+        return None;
+    }
+
+    if let Some(rpm_path) = ctx.resolve_binary("rpm") {
+        let program = if ctx.has_path_override() {
+            rpm_path.to_string_lossy().to_string()
+        } else {
+            "rpm".to_string()
+        };
+        for path in &candidates {
+            if let Ok(out) = run_command_capture(
+                &program,
+                &[
+                    "-qf".into(),
+                    "--qf".into(),
+                    "%{NAME}\n".into(),
+                    path.clone(),
+                ],
+                ctx.timeout,
+                true,
+            )
+            .await
+            {
+                if let Some(pkg) = parse_rpm_owner(&out) {
+                    let mgr = if ctx.resolve_binary("dnf").is_some() {
+                        "dnf"
+                    } else if ctx.resolve_binary("yum").is_some() {
+                        "yum"
+                    } else {
+                        "dnf"
+                    };
+                    return Some(format!("sudo {mgr} upgrade {pkg}"));
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -778,6 +921,7 @@ ruff v0.9.2
                 user: None,
                 node: None,
                 vmid: None,
+                hostname: None,
                 cmd: None,
                 url: None,
                 regex: None,
@@ -793,6 +937,7 @@ ruff v0.9.2
                 user: None,
                 node: None,
                 vmid: None,
+                hostname: None,
                 cmd: Some(vec!["sh".into(), "-c".into(), "echo 'app 3.2.1'".into()]),
                 url: None,
                 regex: None,
@@ -802,5 +947,269 @@ ruff v0.9.2
         let fb_res = probe_target(&target, &ctx).await.unwrap();
         assert_eq!(fb_res.version, "3.2.1");
         assert_eq!(fb_res.source, "script:sh");
+    }
+
+    #[test]
+    fn infer_upgrade_cmd_covers_uv_pipx_mise_binstall_and_fallbacks() {
+        assert_eq!(
+            infer_upgrade_cmd(
+                "uv",
+                "uv",
+                Some("/home/nick/.local/bin/uv"),
+                Some("local:uv"),
+                &[]
+            )
+            .as_deref(),
+            Some("uv self update")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "uv",
+                "uv",
+                Some("/home/nick/.cargo/bin/uv"),
+                Some("local:uv"),
+                &[]
+            )
+            .as_deref(),
+            Some("uv self update")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "uv",
+                "uv",
+                Some("/opt/homebrew/Cellar/uv/0.5.0/bin/uv"),
+                Some("local:uv"),
+                &[]
+            )
+            .as_deref(),
+            Some("brew upgrade uv")
+        );
+
+        assert_eq!(
+            infer_upgrade_cmd(
+                "httpie",
+                "http",
+                Some("/home/nick/.local/share/pipx/venvs/httpie/bin/http"),
+                Some("local:http"),
+                &[]
+            )
+            .as_deref(),
+            Some("pipx upgrade httpie")
+        );
+
+        assert_eq!(
+            infer_upgrade_cmd(
+                "ripgrep",
+                "rg",
+                Some("/home/nick/.local/share/mise/installs/ripgrep/14.1.0/bin/rg"),
+                Some("local:rg"),
+                &[]
+            )
+            .as_deref(),
+            Some("mise upgrade ripgrep")
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "node",
+                "node",
+                Some("/home/nick/.local/share/mise/shims/node"),
+                Some("local:node"),
+                &[]
+            )
+            .as_deref(),
+            Some("mise upgrade node")
+        );
+
+        assert_eq!(
+            infer_upgrade_cmd(
+                "cargo-binstall",
+                "cargo-binstall",
+                Some("/home/nick/.cargo/bin/cargo-binstall"),
+                Some("local:cargo-binstall"),
+                &[]
+            )
+            .as_deref(),
+            Some("cargo binstall -y cargo-binstall")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_bin = dir.path().join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let mytool = cargo_bin.join("mytool");
+        std::fs::write(&mytool, "#!/bin/sh\necho 1.0.0\n").unwrap();
+        assert_eq!(
+            infer_upgrade_cmd(
+                "mytool",
+                "mytool",
+                Some(&mytool.to_string_lossy()),
+                Some("local:mytool"),
+                &[]
+            )
+            .as_deref(),
+            Some("cargo install mytool")
+        );
+
+        let binstall = cargo_bin.join("cargo-binstall");
+        std::fs::write(&binstall, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binstall, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            infer_upgrade_cmd(
+                "mytool",
+                "mytool",
+                Some(&mytool.to_string_lossy()),
+                Some("local:mytool"),
+                &[]
+            )
+            .as_deref(),
+            Some("cargo binstall -y mytool")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pipx_bin = dir.path().join("pipx/venvs/black/bin");
+            let local_bin = dir.path().join(".local/bin");
+            std::fs::create_dir_all(&pipx_bin).unwrap();
+            std::fs::create_dir_all(&local_bin).unwrap();
+            let real_black = pipx_bin.join("black");
+            std::fs::write(&real_black, "#!/bin/sh\necho 24.1.0\n").unwrap();
+            std::fs::set_permissions(&real_black, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let sym_black = local_bin.join("black");
+            std::os::unix::fs::symlink(&real_black, &sym_black).unwrap();
+            assert_eq!(
+                infer_upgrade_cmd(
+                    "black",
+                    "black",
+                    Some(&sym_black.to_string_lossy()),
+                    Some("local:black"),
+                    &[]
+                )
+                .as_deref(),
+                Some("pipx upgrade black")
+            );
+        }
+
+        // Unmanaged custom binaries fall back to None
+        assert_eq!(
+            infer_upgrade_cmd(
+                "custom",
+                "custom",
+                Some("/home/nick/.local/bin/custom"),
+                Some("local:custom"),
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            infer_upgrade_cmd(
+                "custom",
+                "custom",
+                Some("/usr/local/bin/custom"),
+                Some("local:custom"),
+                &[]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn system_package_parsers_handle_dpkg_and_rpm_outputs() {
+        assert!(is_system_bin_path("/usr/bin/curl"));
+        assert!(is_system_bin_path("/bin/sh"));
+        assert!(!is_system_bin_path("/usr/local/bin/custom"));
+        assert!(!is_system_bin_path("/home/nick/.local/bin/uv"));
+
+        assert_eq!(
+            parse_dpkg_owner("curl: /usr/bin/curl\n").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            parse_dpkg_owner("libc-bin:amd64: /usr/bin/ldd\n").as_deref(),
+            Some("libc-bin")
+        );
+        assert_eq!(parse_dpkg_owner(""), None);
+        assert_eq!(
+            parse_dpkg_owner("dpkg-query: no path found matching pattern /usr/bin/missing"),
+            None
+        );
+
+        assert_eq!(parse_rpm_owner("git\n").as_deref(), Some("git"));
+        assert_eq!(
+            parse_rpm_owner("file /usr/bin/foo is not owned by any package\n"),
+            None
+        );
+        assert_eq!(parse_rpm_owner("   "), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn infer_system_package_upgrade_cmd_supports_dpkg_rpm_and_unowned_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dpkg_dir = tempfile::tempdir().unwrap();
+        let dpkg_script = dpkg_dir.path().join("dpkg");
+        std::fs::write(
+            &dpkg_script,
+            "#!/bin/sh\nif [ \"$2\" = \"/usr/bin/owned-deb\" ]; then\n  echo \"owned-deb-pkg: /usr/bin/owned-deb\"\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dpkg_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dpkg_ctx = ProbeContext::new(
+            std::time::Duration::from_secs(2),
+            crate::config::PveExecMode::SshPct,
+            reqwest::Client::new(),
+        )
+        .with_path_dirs(vec![dpkg_dir.path().to_path_buf()]);
+
+        assert_eq!(
+            infer_system_package_upgrade_cmd("/usr/bin/owned-deb", &dpkg_ctx)
+                .await
+                .as_deref(),
+            Some("sudo apt install --only-upgrade owned-deb-pkg")
+        );
+        assert_eq!(
+            infer_system_package_upgrade_cmd("/usr/bin/unowned-deb", &dpkg_ctx).await,
+            None
+        );
+        assert_eq!(
+            infer_system_package_upgrade_cmd("/usr/local/bin/custom", &dpkg_ctx).await,
+            None
+        );
+
+        let rpm_dir = tempfile::tempdir().unwrap();
+        let rpm_script = rpm_dir.path().join("rpm");
+        std::fs::write(
+            &rpm_script,
+            "#!/bin/sh\nif [ \"$4\" = \"/usr/bin/owned-rpm\" ]; then\n  echo \"owned-rpm-pkg\"\n  exit 0\nfi\necho \"file $4 is not owned by any package\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&rpm_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dnf_script = rpm_dir.path().join("dnf");
+        std::fs::write(&dnf_script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dnf_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rpm_ctx = ProbeContext::new(
+            std::time::Duration::from_secs(2),
+            crate::config::PveExecMode::SshPct,
+            reqwest::Client::new(),
+        )
+        .with_path_dirs(vec![rpm_dir.path().to_path_buf()]);
+
+        assert_eq!(
+            infer_system_package_upgrade_cmd("/usr/bin/owned-rpm", &rpm_ctx)
+                .await
+                .as_deref(),
+            Some("sudo dnf upgrade owned-rpm-pkg")
+        );
+        assert_eq!(
+            infer_system_package_upgrade_cmd("/usr/bin/unowned-rpm", &rpm_ctx).await,
+            None
+        );
     }
 }

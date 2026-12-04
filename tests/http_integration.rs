@@ -42,6 +42,7 @@ fn http_target(name: &str, repo: &str, url: String, mode: UpstreamKind) -> Targe
             user: None,
             node: None,
             vmid: None,
+            hostname: None,
             cmd: None,
             url: Some(url),
             regex: Some(r"v?([0-9]+\.[0-9]+\.[0-9]+)".to_string()),
@@ -3043,6 +3044,7 @@ async fn upgrade_infers_local_cmd_and_notify_upgrade_marks_read_only_on_success(
             user: None,
             node: None,
             vmid: None,
+            hostname: None,
             cmd: None,
             url: None,
             regex: None,
@@ -3379,4 +3381,240 @@ services:
     assert_eq!(find("explicit-target")["installed"], "2.5.0");
     assert!(arr.iter().all(|r| r["name"] != "explicit_svc"));
     assert!(arr.iter().all(|r| r["name"] != "ignored_svc"));
+}
+
+#[tokio::test]
+async fn github_disk_cache_serves_within_ttl_and_revalidates_with_etag() {
+    use relwatch::upstream::DiskCache;
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/cached/releases/latest"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"gh-v1\"")
+                .set_body_json(serde_json::json!({
+                    "tag_name": "v1.0.0",
+                    "html_url": "https://github.com/acme/cached/releases/tag/v1.0.0",
+                    "published_at": "2026-01-01T00:00:00Z"
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = DiskCache::new(cache_dir.path().to_path_buf(), Duration::from_secs(300));
+    let c1 = GitHubClient::with_base(
+        server.uri(),
+        no_proxy_client(),
+        None,
+        Duration::from_secs(5),
+    )
+    .with_disk_cache(cache.clone());
+    let first = c1.latest_release("acme/cached").await.unwrap();
+    assert_eq!(first.version, "v1.0.0");
+
+    // Second run within TTL hits disk cache with zero network requests (mock expect(1) holds)
+    let c2 = GitHubClient::with_base(
+        server.uri(),
+        no_proxy_client(),
+        None,
+        Duration::from_secs(5),
+    )
+    .with_disk_cache(cache);
+    let second = c2.latest_release("acme/cached").await.unwrap();
+    assert_eq!(second.version, "v1.0.0");
+
+    // Verify 304 Not Modified revalidation and 200 update after expiration
+    let server2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/etag/releases/latest"))
+        .and(wiremock::matchers::header("If-None-Match", "\"gh-v1\""))
+        .respond_with(ResponseTemplate::new(304).insert_header("ETag", "\"gh-v1\""))
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let url = format!("{}/repos/acme/etag/releases/latest", server2.uri());
+    let stale_key = format!("anon|{url}");
+    let short_cache = DiskCache::new(cache_dir.path().to_path_buf(), Duration::from_secs(60));
+    let entry_path = short_cache.entry_path("github", &stale_key);
+    std::fs::write(
+        &entry_path,
+        serde_json::json!({
+            "stored_at_secs": 1,
+            "status": 200,
+            "etag": "\"gh-v1\"",
+            "body": r#"{"tag_name":"v2.0.0","html_url":null,"published_at":null}"#
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let c3 = GitHubClient::with_base(
+        server2.uri(),
+        no_proxy_client(),
+        None,
+        Duration::from_secs(5),
+    )
+    .with_disk_cache(short_cache.clone());
+    let revalidated = c3.latest_release("acme/etag").await.unwrap();
+    assert_eq!(revalidated.version, "v2.0.0");
+
+    // Subsequent call within refreshed TTL uses touched cache entry without hitting server2
+    let c4 = GitHubClient::with_base(
+        server2.uri(),
+        no_proxy_client(),
+        None,
+        Duration::from_secs(5),
+    )
+    .with_disk_cache(short_cache);
+    let touched = c4.latest_release("acme/etag").await.unwrap();
+    assert_eq!(touched.version, "v2.0.0");
+
+    // Disabled cache (--no-cache equivalent) hits network every time
+    let server3 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/nocache/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v3.0.0",
+            "html_url": null,
+            "published_at": null
+        })))
+        .expect(2)
+        .mount(&server3)
+        .await;
+    let c_no_cache = GitHubClient::with_base(
+        server3.uri(),
+        no_proxy_client(),
+        None,
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        c_no_cache
+            .latest_release("acme/nocache")
+            .await
+            .unwrap()
+            .version,
+        "v3.0.0"
+    );
+    assert_eq!(
+        c_no_cache
+            .latest_release("acme/nocache")
+            .await
+            .unwrap()
+            .version,
+        "v3.0.0"
+    );
+}
+
+#[tokio::test]
+async fn oci_disk_cache_serves_within_ttl_and_revalidates_with_etag() {
+    use relwatch::upstream::DiskCache;
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"oci-v1\"")
+                .set_body_json(serde_json::json!({
+                    "name": "acme/app",
+                    "tags": ["1.0.0", "1.1.0"]
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = DiskCache::new(cache_dir.path().to_path_buf(), Duration::from_secs(300));
+    let o1 = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", server.uri())
+        .with_disk_cache(cache.clone());
+    assert_eq!(
+        o1.latest_tag("ghcr.io", "acme/app").await.unwrap().version,
+        "1.1.0"
+    );
+
+    // Second OciClient shares disk cache and makes 0 HTTP requests
+    let o2 = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", server.uri())
+        .with_disk_cache(cache);
+    assert_eq!(
+        o2.latest_tag("ghcr.io", "acme/app").await.unwrap().version,
+        "1.1.0"
+    );
+
+    // Expired entry revalidates via If-None-Match -> 304 Not Modified (even across 401 Bearer challenge)
+    let auth_server = MockServer::start().await;
+    let token_url = format!("{}/token", auth_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "tok-304",
+            "expires_in": 300
+        })))
+        .expect(1)
+        .mount(&auth_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/priv/tags/list"))
+        .and(wiremock::matchers::header("If-None-Match", "\"oci-priv\""))
+        .and(wiremock::matchers::header(
+            "Authorization",
+            "Bearer tok-304",
+        ))
+        .respond_with(ResponseTemplate::new(304).insert_header("ETag", "\"oci-priv\""))
+        .expect(1)
+        .mount(&auth_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/acme/priv/tags/list"))
+        .and(wiremock::matchers::header("If-None-Match", "\"oci-priv\""))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "WWW-Authenticate",
+            format!(
+                "Bearer realm=\"{token_url}\",service=\"ghcr.io\",scope=\"repository:acme/priv:pull\""
+            ),
+        ))
+        .expect(1)
+        .mount(&auth_server)
+        .await;
+
+    let oci_cache = DiskCache::new(cache_dir.path().to_path_buf(), Duration::from_secs(60));
+    let oci_key = format!("{}|acme/priv", auth_server.uri());
+    std::fs::write(
+        oci_cache.entry_path("oci", &oci_key),
+        serde_json::json!({
+            "stored_at_secs": 1,
+            "status": 200,
+            "etag": "\"oci-priv\"",
+            "body": r#"["2.0.0","2.1.0"]"#
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let o3 = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", auth_server.uri())
+        .with_disk_cache(oci_cache.clone());
+    assert_eq!(
+        o3.latest_tag("ghcr.io", "acme/priv").await.unwrap().version,
+        "2.1.0"
+    );
+
+    // Refreshed entry now hits disk cache with zero HTTP calls
+    let o4 = OciClient::new(no_proxy_client(), Duration::from_secs(5))
+        .with_registry_override("ghcr.io", auth_server.uri())
+        .with_disk_cache(oci_cache);
+    assert_eq!(
+        o4.latest_tag("ghcr.io", "acme/priv").await.unwrap().version,
+        "2.1.0"
+    );
 }

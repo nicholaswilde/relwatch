@@ -294,6 +294,7 @@ pub async fn execute_notify_with_io(
                         user: None,
                         node: None,
                         vmid: None,
+                        hostname: None,
                         cmd: None,
                         url: None,
                         regex: None,

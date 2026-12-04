@@ -15,6 +15,32 @@ pub enum OutputFormat {
     Plain,
 }
 
+/// Parse a duration string (`"300"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`) into seconds.
+pub fn parse_duration_secs(raw: &str) -> std::result::Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+    let last = trimmed.chars().last().unwrap_or_default();
+    let (digits, mult) = match last {
+        's' | 'S' => (&trimmed[..trimmed.len() - 1], 1u64),
+        'm' | 'M' => (&trimmed[..trimmed.len() - 1], 60u64),
+        'h' | 'H' => (&trimmed[..trimmed.len() - 1], 3600u64),
+        'd' | 'D' => (&trimmed[..trimmed.len() - 1], 86_400u64),
+        c if c.is_ascii_digit() => (trimmed, 1u64),
+        _ => return Err(format!("invalid duration '{trimmed}'")),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid duration '{trimmed}'"));
+    }
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid duration '{trimmed}'"))?;
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("duration '{trimmed}' overflows u64"))
+}
+
 const EXIT_CODES_AFTER_HELP: &str = "\
 Exit Codes:
   0  Clean (all checks succeeded)
@@ -69,6 +95,25 @@ pub struct Cli {
     /// Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)
     #[arg(long, global = true, default_value_t = false)]
     pub include_prereleases: bool,
+
+    /// Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)
+    #[arg(
+        long,
+        global = true,
+        env = "RELWATCH_CACHE_TTL",
+        value_name = "DURATION",
+        value_parser = parse_duration_secs
+    )]
+    pub cache_ttl: Option<u64>,
+
+    /// Bypass and disable the local upstream metadata disk cache
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        env = "RELWATCH_NO_CACHE"
+    )]
+    pub no_cache: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -399,5 +444,29 @@ mod tests {
                 verify: true,
             } if targets == &["foo".to_string()] && g == "apps" && n == "pve04"
         ));
+    }
+
+    #[test]
+    fn parse_duration_secs_and_cache_flags() {
+        assert_eq!(parse_duration_secs("0").unwrap(), 0);
+        assert_eq!(parse_duration_secs("30").unwrap(), 30);
+        assert_eq!(parse_duration_secs("45s").unwrap(), 45);
+        assert_eq!(parse_duration_secs("5m").unwrap(), 300);
+        assert_eq!(parse_duration_secs("2H").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1d").unwrap(), 86_400);
+
+        for bad in ["", "  ", "-5", "abc", "10x", "m"] {
+            assert!(
+                parse_duration_secs(bad).is_err(),
+                "expected err for '{bad}'"
+            );
+        }
+
+        let cli = Cli::try_parse_from(["relwatch", "--cache-ttl", "5m", "check"]).unwrap();
+        assert_eq!(cli.cache_ttl, Some(300));
+        assert!(!cli.no_cache);
+
+        let no_cache_cli = Cli::try_parse_from(["relwatch", "--no-cache", "check"]).unwrap();
+        assert!(no_cache_cli.no_cache);
     }
 }

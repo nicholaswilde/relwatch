@@ -2,13 +2,17 @@ use std::cmp::Ordering;
 use std::process::Command;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT,
+};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::time::timeout;
 
 use crate::config::UpstreamKind;
-use crate::upstream::{parse_next_link, BoxFuture, Upstream, UpstreamRelease};
+use crate::upstream::{
+    parse_next_link, BoxFuture, DiskCache, DiskCacheEntry, Upstream, UpstreamRelease,
+};
 use crate::version::{
     compare_version_order, extract_notification_version, has_non_release_prefix, is_prerelease_tag,
 };
@@ -85,6 +89,7 @@ pub struct GitHubClient {
     token: Option<String>,
     timeout: Duration,
     max_pages: usize,
+    disk_cache: Option<DiskCache>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,11 +189,18 @@ impl GitHubClient {
             token,
             timeout,
             max_pages: DEFAULT_MAX_GITHUB_PAGES,
+            disk_cache: None,
         }
     }
 
     pub fn with_max_pages(mut self, max_pages: usize) -> Self {
         self.max_pages = max_pages.max(1);
+        self
+    }
+
+    /// Attach a local short-TTL disk cache (with `ETag`/`If-None-Match` support).
+    pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
+        self.disk_cache = Some(cache);
         self
     }
 
@@ -241,6 +253,107 @@ impl GitHubClient {
         Ok((data, resp_headers))
     }
 
+    async fn fetch_json_cached<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        cache_not_found: bool,
+    ) -> Result<(T, HeaderMap), (Option<StatusCode>, String)> {
+        let Some(cache) = self.disk_cache.as_ref().filter(|c| c.is_enabled()) else {
+            return self.fetch_json_with_status(url).await;
+        };
+
+        let cache_key = format!(
+            "{}|{url}",
+            if self.token.is_some() { "auth" } else { "anon" }
+        );
+        let mut stale_entry: Option<DiskCacheEntry> = None;
+        if let Some(entry) = cache.load("github", &cache_key) {
+            if entry.is_fresh(cache.ttl()) {
+                if entry.status == StatusCode::NOT_FOUND.as_u16() && cache_not_found {
+                    return Err((
+                        Some(StatusCode::NOT_FOUND),
+                        "GitHub API HTTP 404 (cached)".to_string(),
+                    ));
+                }
+                if entry.status == StatusCode::OK.as_u16() {
+                    if let Ok(parsed) = serde_json::from_str::<T>(&entry.body) {
+                        return Ok((parsed, HeaderMap::new()));
+                    }
+                }
+            } else if entry.status == StatusCode::OK.as_u16() && entry.etag.is_some() {
+                stale_entry = Some(entry);
+            }
+        }
+
+        let mut headers = self.build_headers().map_err(|e| (None, e))?;
+        if let Some(ref entry) = stale_entry {
+            if let Some(ref etag) = entry.etag {
+                if let Ok(val) = HeaderValue::from_str(etag) {
+                    headers.insert(IF_NONE_MATCH, val);
+                }
+            }
+        }
+
+        let resp = timeout(self.timeout, self.client.get(url).headers(headers).send())
+            .await
+            .map_err(|_| (None, format!("GitHub request timed out for {url}")))?
+            .map_err(|err| (None, format!("GitHub request failed for {url}: {err}")))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED {
+            if let Some(entry) = stale_entry {
+                let resp_headers = resp.headers().clone();
+                let new_etag = resp_headers
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if let Ok(parsed) = serde_json::from_str::<T>(&entry.body) {
+                    cache.touch("github", &cache_key, entry, new_etag);
+                    return Ok((parsed, resp_headers));
+                }
+            }
+        }
+
+        check_rate_limit(&resp).map_err(|e| (Some(status), e))?;
+
+        if !status.is_success() {
+            if status == StatusCode::NOT_FOUND && cache_not_found {
+                cache.store(
+                    "github",
+                    &cache_key,
+                    StatusCode::NOT_FOUND.as_u16(),
+                    None,
+                    String::new(),
+                );
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err((
+                Some(status),
+                format!("GitHub API HTTP {}: {}", status.as_u16(), body.trim()),
+            ));
+        }
+
+        let resp_headers = resp.headers().clone();
+        let resp_etag = resp_headers
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp.text().await.map_err(|err| {
+            (
+                Some(status),
+                format!("failed reading GitHub response from {url}: {err}"),
+            )
+        })?;
+        let data = serde_json::from_str::<T>(&body).map_err(|err| {
+            (
+                Some(status),
+                format!("failed parsing GitHub JSON from {url}: {err}"),
+            )
+        })?;
+        cache.store("github", &cache_key, status.as_u16(), resp_etag, body);
+        Ok((data, resp_headers))
+    }
+
     async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
@@ -250,8 +363,14 @@ impl GitHubClient {
             .map_err(|(_, msg)| msg)
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, String> {
-        self.get_json_with_headers(url).await.map(|(data, _)| data)
+    async fn get_json_cached<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<T, String> {
+        self.fetch_json_cached(url, false)
+            .await
+            .map(|(data, _)| data)
+            .map_err(|(_, msg)| msg)
     }
 
     pub async fn latest_release(&self, repo: &str) -> Result<UpstreamRelease, String> {
@@ -266,7 +385,7 @@ impl GitHubClient {
         include_prereleases: bool,
     ) -> Result<UpstreamRelease, String> {
         let url = format!("{}/repos/{repo}/releases/latest", self.api_base);
-        match self.fetch_json_with_status::<ReleaseResp>(&url).await {
+        match self.fetch_json_cached::<ReleaseResp>(&url, true).await {
             Ok((rel, _)) => Ok(UpstreamRelease {
                 version: rel.tag_name,
                 url: rel.html_url,
@@ -292,7 +411,7 @@ impl GitHubClient {
         include_prereleases: bool,
     ) -> Result<UpstreamRelease, String> {
         let url = format!("{}/repos/{repo}/tags?per_page=100", self.api_base);
-        let tags: Vec<TagResp> = self.get_json(&url).await?;
+        let tags: Vec<TagResp> = self.get_json_cached(&url).await?;
         if tags.is_empty() {
             return Err(format!("no tags found for {repo}"));
         }
@@ -308,12 +427,12 @@ impl GitHubClient {
 
     pub async fn default_branch_commit(&self, repo: &str) -> Result<UpstreamRelease, String> {
         let repo_url = format!("{}/repos/{repo}", self.api_base);
-        let info: RepoResp = self.get_json(&repo_url).await?;
+        let info: RepoResp = self.get_json_cached(&repo_url).await?;
         let commit_url = format!(
             "{}/repos/{repo}/commits/{}",
             self.api_base, info.default_branch
         );
-        let commit: CommitResp = self.get_json(&commit_url).await?;
+        let commit: CommitResp = self.get_json_cached(&commit_url).await?;
         Ok(UpstreamRelease {
             version: commit.sha,
             url: commit.html_url,
@@ -362,7 +481,7 @@ impl GitHubClient {
     }
 
     async fn fetch_release_tag_info(&self, url: &str) -> Option<ResolvedNotification> {
-        let rel = self.get_json::<ReleaseResp>(url).await.ok()?;
+        let rel = self.get_json_cached::<ReleaseResp>(url).await.ok()?;
         (!rel.tag_name.trim().is_empty()).then_some(ResolvedNotification {
             version: rel.tag_name,
             prerelease: rel.prerelease,

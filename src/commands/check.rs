@@ -113,7 +113,12 @@ pub(crate) async fn evaluate_targets<'a>(
                 Err(e) => (Err(e), None),
             };
 
-            let row = build_check_row(target, installed_res, upstream_res.map(|u| u.version));
+            let mut row = build_check_row(target, installed_res, upstream_res.map(|u| u.version));
+            if row.vmid.is_none() {
+                if let Some(ref meta) = installed_meta {
+                    row.vmid = parse_pct_source_vmid(&meta.source);
+                }
+            }
             EvaluatedTarget {
                 target,
                 row,
@@ -250,6 +255,12 @@ async fn lookup_target_upstream(
                 .await
         }
     }
+}
+
+fn parse_pct_source_vmid(source: &str) -> Option<u32> {
+    let rest = source.strip_prefix("pct:")?;
+    let (_, vmid_str) = rest.rsplit_once('/')?;
+    vmid_str.parse::<u32>().ok()
 }
 
 fn build_check_row(

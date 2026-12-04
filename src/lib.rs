@@ -24,11 +24,12 @@ use commands::list::execute_list;
 use commands::notify::{execute_notify, NotifyOptions};
 use commands::update::{run_self_update, SelfUpdateOptions};
 use commands::upgrade::{execute_upgrade, UpgradeOptions};
-use config::resolve_config;
+use config::{default_cache_dir, resolve_config};
 use error::{RelwatchError, Result};
 use probe::ProbeContext;
 use upstream::github::{resolve_github_token, GitHubClient};
 use upstream::oci::OciClient;
+use upstream::DiskCache;
 
 /// CLI binary entrypoint mapping domain errors to documented exit codes (`0`, `1`, `2`, `3`).
 pub fn run() -> ExitCode {
@@ -92,11 +93,20 @@ pub fn run_cli(cli: Cli, out: &mut dyn Write) -> Result<()> {
         .map_err(|err| RelwatchError::Other(err.into()))?;
 
     let token = resolve_github_token(cli.token.as_deref()).map(|(tok, _)| tok);
-    let github = GitHubClient::new(http_client.clone(), token.clone(), timeout);
-    let oci = OciClient::new(http_client.clone(), timeout)
+    let disk_cache = if cfg.cache_ttl_secs > 0 {
+        default_cache_dir().map(|dir| DiskCache::new(dir, Duration::from_secs(cfg.cache_ttl_secs)))
+    } else {
+        None
+    };
+    let mut github = GitHubClient::new(http_client.clone(), token.clone(), timeout);
+    let mut oci = OciClient::new(http_client.clone(), timeout)
         .with_github_token(token)
         .with_docker_hub_env()
         .with_default_docker_config();
+    if let Some(cache) = disk_cache {
+        github = github.with_disk_cache(cache.clone());
+        oci = oci.with_disk_cache(cache);
+    }
     let probe_ctx = ProbeContext::new(timeout, cfg.pve_exec, http_client);
 
     let rt = tokio::runtime::Builder::new_multi_thread()

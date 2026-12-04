@@ -3,13 +3,14 @@ pub mod http;
 pub mod local;
 pub mod ssh;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::config::{ProbeKind, ProbeSpec, PveExecMode, TargetConfig};
 
@@ -24,6 +25,8 @@ pub struct InstalledVersion {
     pub bin_path: Option<String>,
 }
 
+type PctListCacheMap = HashMap<String, Arc<OnceCell<Result<Vec<ssh::PctListEntry>, String>>>>;
+
 /// Shared execution context passed to probes.
 #[derive(Clone, Debug)]
 pub struct ProbeContext {
@@ -31,17 +34,19 @@ pub struct ProbeContext {
     pub pve_exec: PveExecMode,
     pub http_client: reqwest::Client,
     uv_tool_cache: Arc<OnceCell<Vec<local::UvToolEntry>>>,
+    pct_list_cache: Arc<Mutex<PctListCacheMap>>,
     path_override: Option<Vec<PathBuf>>,
 }
 
 impl ProbeContext {
-    /// Construct a new `ProbeContext` with an empty per-run `uv tool list` cache.
+    /// Construct a new `ProbeContext` with empty per-run caches.
     pub fn new(timeout: Duration, pve_exec: PveExecMode, http_client: reqwest::Client) -> Self {
         Self {
             timeout,
             pve_exec,
             http_client,
             uv_tool_cache: Arc::new(OnceCell::new()),
+            pct_list_cache: Arc::new(Mutex::new(HashMap::new())),
             path_override: None,
         }
     }
@@ -53,17 +58,19 @@ impl ProbeContext {
             pve_exec: self.pve_exec,
             http_client: self.http_client.clone(),
             uv_tool_cache: Arc::clone(&self.uv_tool_cache),
+            pct_list_cache: Arc::clone(&self.pct_list_cache),
             path_override: self.path_override.clone(),
         }
     }
 
-    /// Return a clone with a fresh per-run `uv tool list` cache (for post-upgrade verification).
+    /// Return a clone with fresh per-run caches (for post-upgrade verification).
     pub fn with_fresh_cache(&self) -> Self {
         Self {
             timeout: self.timeout,
             pve_exec: self.pve_exec,
             http_client: self.http_client.clone(),
             uv_tool_cache: Arc::new(OnceCell::new()),
+            pct_list_cache: Arc::new(Mutex::new(HashMap::new())),
             path_override: self.path_override.clone(),
         }
     }
@@ -76,6 +83,16 @@ impl ProbeContext {
             uv_tool_cache: Arc::new(cell),
             ..self
         }
+    }
+
+    /// Pre-populate cached `pct list` entries for a node (for deterministic testing).
+    pub fn with_pct_list(self, node: impl Into<String>, entries: Vec<ssh::PctListEntry>) -> Self {
+        let cell = OnceCell::new();
+        let _ = cell.set(Ok(entries));
+        if let Ok(mut guard) = self.pct_list_cache.try_lock() {
+            guard.insert(node.into().trim().to_ascii_lowercase(), Arc::new(cell));
+        }
+        self
     }
 
     /// Override `$PATH` lookup directories (for deterministic testing without mutating global env).
@@ -120,6 +137,40 @@ impl ProbeContext {
         Fut: Future<Output = Vec<local::UvToolEntry>>,
     {
         self.uv_tool_cache.get_or_init(loader).await.as_slice()
+    }
+
+    /// Return parsed `pct list` entries for `node`, executing `ssh <node> pct list` at most once per node per run.
+    pub async fn pct_list(&self, node: &str) -> Result<Vec<ssh::PctListEntry>, String> {
+        let key = node.trim().to_ascii_lowercase();
+        let cell = {
+            let mut guard = self.pct_list_cache.lock().await;
+            Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )
+        };
+        cell.get_or_init(|| async {
+            let (program, args) = ssh::build_pct_list_command(node, self.timeout);
+            let exec_program = if self.has_path_override() {
+                self.resolve_binary(&program)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or(program)
+            } else {
+                program
+            };
+            let out = local::run_command_capture(&exec_program, &args, self.timeout, true).await?;
+            Ok(ssh::parse_pct_list(&out))
+        })
+        .await
+        .clone()
+    }
+
+    /// Resolve a container VMID on `node` by matching container hostname/name in cached `pct list` output.
+    pub async fn resolve_pct_vmid(&self, node: &str, hostname: &str) -> Result<u32, String> {
+        let entries = self.pct_list(node).await?;
+        ssh::lookup_pct_vmid(&entries, hostname)
+            .ok_or_else(|| format!("no LXC container matching '{hostname}' found on node '{node}'"))
     }
 }
 
@@ -166,7 +217,12 @@ pub async fn run_probe_spec(
         ProbeKind::Pct => {
             let p = ssh::PctProbe {
                 node: spec.node.clone().unwrap_or_default(),
-                vmid: spec.vmid.unwrap_or_default(),
+                vmid: spec.vmid,
+                hostname: Some(
+                    spec.hostname
+                        .clone()
+                        .unwrap_or_else(|| target_name.to_string()),
+                ),
                 cmd: spec.cmd.clone().unwrap_or_default(),
                 regex: spec.regex.clone(),
             };
