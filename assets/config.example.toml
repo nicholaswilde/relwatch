@@ -10,6 +10,8 @@ concurrency = 8
 timeout_secs = 15
 # Proxmox LXC execution mode: "ssh-pct" (ssh <node> pct exec <vmid>) or "pvectl"
 pve_exec = "ssh-pct"
+# Upstream metadata disk cache TTL in seconds (0 disables)
+cache_ttl_secs = 300
 
 # Local binary probe (uses --version / -V, falling back to `uv tool list` and `brew`)
 [[targets]]
@@ -35,6 +37,8 @@ group = "apps"
 repo = "Stirling-Tools/Stirling-PDF"
 probe = "pct"
 node = "pve04"
+# Optional: omit `vmid` to discover it dynamically via cached `pct list` (using `hostname` or `name`)
+# hostname = "stirling-pdf"
 vmid = 133
 cmd = [
   "unzip",
@@ -91,7 +95,7 @@ regex = '([0-9.]+)'
 # probe = "http"
 # url = "http://127.0.0.1:8080/version"
 
-# Group defaults, templated upgrade_cmd, aliases, and custom script probe
+# Group defaults, static/runtime templated upgrade_cmd ({name}/{node}/{vmid}/{repo}/{version}/{tag}/{installed}), aliases, and custom script probe
 # [groups.scrapers]
 # probe = "script"
 # node = "pve04"
@@ -106,7 +110,8 @@ regex = '([0-9.]+)'
 # cmd = ["sh", "-c", "curl -fsSL http://127.0.0.1:1411/api/version"]
 # regex = 'v?([0-9]+\.[0-9]+\.[0-9]+)'
 
-# Compose scan ignore rules
+# Compose scan paths and ignore rules
 # [compose]
+# scan_paths = ["/srv/stacks"]
 # ignore_images = ["fluent-bit-16k:*", "local-app"]
 # ignore_paths = ["stacks/experimental"]

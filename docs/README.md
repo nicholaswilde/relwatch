@@ -47,11 +47,13 @@ relwatch check
 # Check only outdated targets and fail with exit code 2 if any are behind (use --fail-on-error for exit code 3)
 relwatch check --outdated-only --fail-on-outdated
 
-# Preview or run configured upgrade_cmd for outdated targets
+# Preview or run upgrade commands for outdated targets (and verify installed versions)
 relwatch upgrade --dry-run
+relwatch upgrade --verify --yes
 
-# Match unread GitHub release notifications against installed targets
+# Match unread GitHub release notifications against installed targets (or upgrade and mark read)
 relwatch notify
+relwatch notify --upgrade --mark-read
 
 # Scan Docker Compose files for floating tags and check OCI registries
 relwatch compose /srv/stacks

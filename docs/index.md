@@ -50,14 +50,16 @@ relwatch init
 # Check installed vs upstream versions concurrently
 relwatch check
 
-# Preview configured upgrade_cmd for outdated targets
+# Preview or run upgrade commands and re-verify installed versions
 relwatch upgrade --dry-run
+relwatch upgrade --verify --yes
 
 # List configured targets without running probes or network requests
 relwatch list
 
-# Match GitHub release notifications against installed targets
+# Match GitHub release notifications against installed targets (optionally scanning Compose stacks or upgrading)
 relwatch notify
+relwatch notify --scan-compose . --upgrade --mark-read
 
 # Scan Docker Compose files for floating tags and check upstream OCI tags
 relwatch compose .

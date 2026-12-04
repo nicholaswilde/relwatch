@@ -5,13 +5,13 @@
 ## Architecture Overview
 
 - `src/main.rs` -> `relwatch::run()` (`src/lib.rs`)
-- `src/cli.rs` — `clap` derive parser with global flags (`--config`, `--output`, `--token`, `--concurrency`, `--timeout`, `--outdated-only`, `--fail-on-outdated`, `--fail-on-error`, `--include-prereleases`) and subcommands (`check`, `upgrade`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update` / `self-update`).
-- `src/config.rs` — Layered configuration precedence (`CLI > RELWATCH_* env > --config OR ./.relwatch.toml > ~/.config/relwatch/config.toml > defaults`), `[groups.<name>]` defaults, `{name}`/`{node}`/`{vmid}`/`{repo}` `upgrade_cmd` templates, target `aliases`, and `[compose]` ignore rules.
+- `src/cli.rs` — `clap` derive parser with global flags (`--config`, `--output`, `--token`, `--concurrency`, `--timeout`, `--outdated-only`, `--fail-on-outdated`, `--fail-on-error`, `--include-prereleases`, `--cache-ttl`, `--no-cache`) and subcommands (`check`, `upgrade`, `notify`, `compose`, `list`, `init`, `doctor`, `completions`, `man`, `update` / `self-update`).
+- `src/config.rs` — Layered configuration precedence (`CLI > RELWATCH_* env > --config OR ./.relwatch.toml > ~/.config/relwatch/config.toml > defaults`), `RELWATCH_CACHE_TTL` / `RELWATCH_NO_CACHE` (`cache_ttl_secs = 300`), `[groups.<name>]` defaults, static (`{name}`, `{node}`, `{vmid}`, `{repo}`) and runtime (`{version}`, `{tag}`, `{installed}`) `upgrade_cmd` templates with safe-token validation, optional `pct` `hostname` / dynamic VMID, target `aliases`, and `[compose]` `scan_paths` + ignore rules.
 - `src/error.rs` — `RelwatchError` (`thiserror`) with `exit_code()`: `3` for `TargetErrorsFound` (`--fail-on-error`), `2` for `OutdatedFound` (`--fail-on-outdated`), `1` for runtime/config errors, `0` on success.
 - `src/version.rs` — `normalize_version`, `extract_version`, `extract_notification_version`, `compare_version_order`, and `compare_versions` (SemVer -> `>=2`-segment dotted-numeric tuple -> commit SHA prefix; rejects `pr-`/`issue-`/`sha-`/`dev-`/`build-`).
 - `src/output.rs` — `comfy-table`, `serde_json`, GFM markdown, and colorized plain TSV renderers (`LOCATION` / `node`+`vmid`, `BIN_PATH`, 7-char commit SHAs in text formats and full SHAs in JSON).
-- `src/probe/` — `local` (`--version`, `-V`, per-run cached `uv tool list`, `brew list --versions`), `script` (local command stdout + optional `regex`, works as `fallback_probe`), `ssh` / `pct` (`ssh -o BatchMode=yes` / `pvectl exec`), `http` (regex / JSON pointer), and `compose` (`ignore::WalkBuilder` + `serde_yaml_ng`, compound floating tags, tag flavors, `[compose]` ignores).
-- `src/upstream/` — `GitHubClient` (releases with 404 tag fallback, SemVer-sorted tags, commits, paginated/pre-filtered release notifications, rate-limit detection, token precedence `RELWATCH_GITHUB_TOKEN > GITHUB_TOKEN > GH_TOKEN > gh auth token`), `OciClient` (Distribution v2 `/v2/{repo}/tags/list` with Link pagination, pre-release filtering, Bearer challenge, GHCR token auth, `~/.docker/config.json`), and `UpstreamCache` (per-run deduplication keyed by `(provider, identifier, mode)`).
+- `src/probe/` — `local` (`--version`, `-V`, per-run cached `uv tool list`, `brew list --versions` with Cellar formula extraction, automatic `upgrade_cmd` inference for `brew`, `uv`, `pipx`, `mise`, `cargo-binstall`/`cargo`, `dpkg`/`rpm`), `script` (local command stdout + optional `regex`, works as `fallback_probe`), `ssh` / `pct` (`ssh -o BatchMode=yes` / `pvectl exec`, dynamic `pct` VMID discovery via cached `pct list`), `http` (regex / JSON pointer), and `compose` (`ignore::WalkBuilder` + `serde_yaml_ng`, `.env` variable interpolation, skipping local `build:`-only services, compound floating tags, tag flavors, `[compose]` ignores).
+- `src/upstream/` — `GitHubClient` (releases with 404 tag fallback, SemVer-sorted tags, commits, paginated/pre-filtered release notifications preferring Release API `tag_name`, rate-limit detection, token precedence `RELWATCH_GITHUB_TOKEN > GITHUB_TOKEN > GH_TOKEN > gh auth token`), `OciClient` (Distribution v2 `/v2/{repo}/tags/list` with Link pagination, partial-semver / prefix-flavored tags, pre-release filtering, HTTP `429`/`5xx` retry/backoff with `Retry-After`, in-memory Bearer token cache, per-registry concurrency limit `2`, GHCR token auth, Docker Hub `index.docker.io` & `~/.docker/config.json` auth, Quay v1 fallback error reporting), `UpstreamCache` (per-run deduplication keyed by `(provider, identifier, mode)`), and `DiskCache` (`$XDG_CACHE_HOME/relwatch`, default `300s`, `ETag` / `If-None-Match` revalidation).
 
 ## Layered Configuration Example
 
@@ -21,6 +21,7 @@ output = "table"
 concurrency = 8
 timeout_secs = 15
 pve_exec = "ssh-pct"
+cache_ttl_secs = 300
 
 [[targets]]
 name = "ripgrep"
@@ -69,8 +70,8 @@ regex = '([0-9.]+)'
 ## CLI Commands
 
 - `relwatch check [TARGETS...] [--group <NAME>] [--node <NODE>]`
-- `relwatch upgrade [TARGETS...] [--group <NAME>] [--node <NODE>] [--dry-run] [--yes]`
-- `relwatch notify [--all] [--group <NAME>] [--mark-read] [--mark-read-all] [--discover-local]`
+- `relwatch upgrade [TARGETS...] [--group <NAME>] [--node <NODE>] [--dry-run] [--yes] [--verify]`
+- `relwatch notify [--all] [--group <NAME>] [--mark-read] [--mark-read-all] [--discover-local] [--scan-compose <PATH>] [--upgrade] [--dry-run] [--yes]`
 - `relwatch compose [PATHS...] [--ignore-floating]`
 - `relwatch list [--group <NAME>]`
 - `relwatch init [--force]`

@@ -22,10 +22,12 @@ _relwatch() {
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
@@ -51,10 +53,12 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::targets -- Specific target names to check (checks all targets if omitted):_default' \
@@ -72,13 +76,16 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--dry-run[Print upgrade commands that would run without executing them]' \
 '-y[Skip interactive confirmation prompts before executing upgrade commands]' \
 '--yes[Skip interactive confirmation prompts before executing upgrade commands]' \
+'--verify[Re-probe upgraded targets and verify installed version matches upstream]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::targets -- Specific target names or aliases to upgrade (checks all targets if omitted):_default' \
@@ -88,6 +95,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '-g+[Filter matched targets by group name]:GROUP:_default' \
 '--group=[Filter matched targets by group name]:GROUP:_default' \
+'*--scan-compose=[Additional Docker Compose paths to scan for matching GHCR release notifications]:SCAN_COMPOSE:_files' \
 '-C+[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '--config=[Path to explicit configuration file (overrides project-local and user global configs)]:CONFIG:_files' \
 '-o+[Output format]:OUTPUT:(table json markdown plain)' \
@@ -95,15 +103,21 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '-a[Include already-read notifications instead of only unread notifications]' \
 '--all[Include already-read notifications instead of only unread notifications]' \
 '--mark-read[Mark matched GitHub notifications as read only when target is up-to-date or ahead]' \
 '--mark-read-all[Mark all matched GitHub notifications as read unconditionally (including outdated or errored)]' \
 '--discover-local[Discover and compare locally installed tools on \$PATH or \`uv tool list\` matching release notifications]' \
+'--upgrade[Execute upgrade commands for outdated matched targets]' \
+'--dry-run[Print upgrade commands that would run without executing them (requires --upgrade)]' \
+'-y[Skip interactive confirmation prompts before executing upgrade commands]' \
+'--yes[Skip interactive confirmation prompts before executing upgrade commands]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -117,11 +131,13 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--ignore-floating[Do not flag floating tags as outdated/failing]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::paths -- Paths to scan recursively (defaults to current directory `.`):_files' \
@@ -138,10 +154,12 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -155,12 +173,14 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '-f[Overwrite an existing .relwatch.toml file]' \
 '--force[Overwrite an existing .relwatch.toml file]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -174,10 +194,12 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -191,10 +213,12 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':shell -- Target shell:(bash elvish fish powershell zsh)' \
@@ -209,10 +233,12 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -227,13 +253,15 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--check[Check if an update is available without installing it]' \
 '-y[Skip confirmation prompt]' \
 '--yes[Skip confirmation prompt]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -248,13 +276,15 @@ _arguments "${_arguments_options[@]}" : \
 '--token=[GitHub API token (fallback\: GITHUB_TOKEN, GH_TOKEN env vars, then \`gh auth token\`)]:TOKEN:_default' \
 '--concurrency=[Maximum number of concurrent probes and upstream lookups]:CONCURRENCY:_default' \
 '--timeout=[Per-target probe and HTTP timeout in seconds]:TIMEOUT:_default' \
+'--cache-ttl=[Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)]:DURATION:_default' \
 '--check[Check if an update is available without installing it]' \
 '-y[Skip confirmation prompt]' \
 '--yes[Skip confirmation prompt]' \
 '--outdated-only[Show only targets that are outdated, floating, or errored]' \
 '--fail-on-outdated[Exit with code 2 when outdated targets or floating compose tags are found]' \
 '--fail-on-error[Exit with code 3 when any target probe or upstream lookup errors]' \
-'--include-prereleases[Include pre-release OCI tags (e.g. -alpha, -beta, -rc) when selecting latest upstream tag]' \
+'--include-prereleases[Include pre-release tags and notifications (e.g. -alpha, -beta, -rc, nightly)]' \
+'--no-cache[Bypass and disable the local upstream metadata disk cache]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0

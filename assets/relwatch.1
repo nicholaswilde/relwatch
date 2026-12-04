@@ -1,10 +1,10 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH relwatch 1  "relwatch v0.1.2" 
+.TH relwatch 1  "relwatch v0.1.4-dirty" 
 .SH NAME
 relwatch \- Declarative, concurrent CLI for tracking installed vs upstream release versions
 .SH SYNOPSIS
-\fBrelwatch\fR [\fB\-C\fR|\fB\-\-config\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-token\fR] [\fB\-\-concurrency\fR] [\fB\-\-timeout\fR] [\fB\-\-outdated\-only\fR] [\fB\-\-fail\-on\-outdated\fR] [\fB\-\-fail\-on\-error\fR] [\fB\-\-include\-prereleases\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+\fBrelwatch\fR [\fB\-C\fR|\fB\-\-config\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-token\fR] [\fB\-\-concurrency\fR] [\fB\-\-timeout\fR] [\fB\-\-outdated\-only\fR] [\fB\-\-fail\-on\-outdated\fR] [\fB\-\-fail\-on\-error\fR] [\fB\-\-include\-prereleases\fR] [\fB\-\-cache\-ttl\fR] [\fB\-\-no\-cache\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
 .SH DESCRIPTION
 Declarative, concurrent CLI for tracking installed vs upstream release versions
 .SH OPTIONS
@@ -48,7 +48,13 @@ Exit with code 2 when outdated targets or floating compose tags are found
 Exit with code 3 when any target probe or upstream lookup errors
 .TP
 \fB\-\-include\-prereleases\fR
-Include pre\-release OCI tags (e.g. \-alpha, \-beta, \-rc) when selecting latest upstream tag
+Include pre\-release tags and notifications (e.g. \-alpha, \-beta, \-rc, nightly)
+.TP
+\fB\-\-cache\-ttl\fR \fI<DURATION>\fR
+Upstream metadata disk cache TTL (e.g. 300, 30s, 5m, 1h; 0 disables)
+.TP
+\fB\-\-no\-cache\fR
+Bypass and disable the local upstream metadata disk cache
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
@@ -96,6 +102,6 @@ Exit Codes:
   2  Outdated targets or floating compose tags found (\-\-fail\-on\-outdated)
   3  Target probe or upstream lookup errors found (\-\-fail\-on\-error)
 .SH VERSION
-vv0.1.2
+vv0.1.4\-dirty
 .SH AUTHORS
 Nicholas Wilde

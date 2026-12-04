@@ -9,13 +9,15 @@
     3. `GH_TOKEN`
     4. `gh auth token` (via GitHub CLI)
 - `relwatch doctor` reports only which source resolved a token, never the token value.
-- OCI registry lookups read credentials locally from `~/.docker/config.json` (and use the resolved GitHub token for `ghcr.io` when available) without logging or printing secrets.
+- OCI registry lookups read credentials locally from `~/.docker/config.json` (including Docker Hub `index.docker.io` and Quay) and use the resolved GitHub token for `ghcr.io` when available without logging or printing secrets; exchanged OCI Bearer tokens are cached in memory only.
+- The local disk cache (`$XDG_CACHE_HOME/relwatch`) stores only upstream HTTP response bodies, status codes, and `ETag` headers — never authentication credentials or tokens.
 
 ## :shield: Transport & Remote Execution
 
 - HTTP and OCI registry lookups use `rustls` TLS (`reqwest` with `rustls-tls`, `default-features = false`) and `self_update` with `ureq` + `rustls` — no OpenSSL runtime dependency.
 - SSH and Proxmox `pct` probes invoke OpenSSH with `-o BatchMode=yes` and `-o ConnectTimeout=<timeout>` and POSIX-escaped command arguments so probes never hang waiting on interactive password prompts.
-- `relwatch upgrade` prompts interactively before executing any configured `upgrade_cmd` and fails closed in non-interactive shells unless `--yes` (`-y`) or `--dry-run` is explicitly passed.
+- Runtime `upgrade_cmd` placeholders (`{version}`, `{tag}`, `{installed}`) reject leading `-` and shell metacharacters before executing upgrade commands.
+- Both `relwatch upgrade` and `relwatch notify --upgrade` prompt interactively before executing any upgrade command and fail closed in non-interactive shells unless `--yes` (`-y`) or `--dry-run` is explicitly passed.
 
 ## :bug: Reporting Vulnerabilities
 

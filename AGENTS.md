@@ -21,7 +21,7 @@ src/
 ├── output.rs          # table / json / markdown / plain formatters
 ├── commands/          # Subcommand handlers (check, upgrade, notify, compose, list, init, doctor, completions, update)
 ├── probe/             # Installed version probes (local, script, ssh/pct, http, compose)
-└── upstream/          # Upstream lookup providers + per-run deduplicated cache (github, oci)
+└── upstream/          # Upstream lookup providers + per-run deduplicated & XDG disk cache (github, oci)
 ```
 
 ### Tooling & Common Workflows
